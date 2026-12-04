@@ -1,0 +1,223 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const bgSource = fs.readFileSync(new URL('../background.js', import.meta.url), 'utf8');
+const fnStart = bgSource.indexOf('function actOnPlatformTab(');
+const fnEnd = bgSource.indexOf('\nchrome.runtime.onMessage.addListener');
+const actSource = bgSource.slice(fnStart, fnEnd);
+
+class FakeEl {
+    constructor(tag, attrs = {}, text = '') {
+        this.tagName = tag.toUpperCase();
+        this.attrs = { ...attrs };
+        this.children = [];
+        this.parent = null;
+        this.textContent = text;
+        this.innerText = text;
+        if (this.tagName === 'TEXTAREA' || this.tagName === 'INPUT') this.value = '';
+        this.disabled = false;
+        this._listeners = {};
+        this._visible = true;
+    }
+    get className() { return this.attrs.class || ''; }
+    getAttribute(k) { return k in this.attrs ? String(this.attrs[k]) : null; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    append(child) { child.parent = this; this.children.push(child); return child; }
+    getClientRects() { return this._visible ? [{ width: 100, height: 24 }] : []; }
+    getBoundingClientRect() { return { left: 10, top: 10, width: 100, height: 24 }; }
+    focus() {}
+    addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
+    dispatchEvent(ev) { for (const fn of this._listeners[ev.type] || []) fn(ev); }
+    click() { this.dispatchEvent({ type: 'click' }); }
+    matches(sel) {
+        if (sel === ':disabled') return !!this.disabled;
+        return matchesSelector(this, sel);
+    }
+    closest(selList) {
+        let cur = this;
+        while (cur) {
+            if (matchesSelector(cur, selList)) return cur;
+            cur = cur.parent;
+        }
+        return null;
+    }
+    querySelectorAll(selList) {
+        const out = [];
+        const walk = node => {
+            for (const c of node.children) {
+                if (matchesSelector(c, selList)) out.push(c);
+                walk(c);
+            }
+        };
+        walk(this);
+        return out;
+    }
+    querySelector(selList) { return this.querySelectorAll(selList)[0] || null; }
+}
+
+function splitCombinators(sel) {
+    const parts = [];
+    let cur = '', inQuotes = false;
+    for (let i = 0; i < sel.length; i++) {
+        const ch = sel[i];
+        if (ch === '"') inQuotes = !inQuotes;
+        if (!inQuotes && (ch === ' ' || ch === '>')) {
+            if (cur.trim()) parts.push(cur.trim());
+            cur = '';
+        } else {
+            cur += ch;
+        }
+    }
+    if (cur.trim()) parts.push(cur.trim());
+    return parts;
+}
+
+function matchSingle(el, sel) {
+    sel = sel.trim();
+    if (!sel) return false;
+    const parts = splitCombinators(sel);
+    if (parts.length > 1) {
+        if (!matchSimple(el, parts[parts.length - 1])) return false;
+        let cur = el.parent;
+        for (let i = parts.length - 2; i >= 0; i--) {
+            let found = false;
+            while (cur) {
+                if (matchSimple(cur, parts[i])) { found = true; cur = cur.parent; break; }
+                cur = cur.parent;
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+    return matchSimple(el, parts[0]);
+}
+
+function matchSimple(el, token) {
+    const tagMatch = token.match(/^([a-zA-Z0-9_-]+)/);
+    if (tagMatch && el.tagName !== tagMatch[1].toUpperCase()) return false;
+    for (const [, id] of token.matchAll(/#([a-zA-Z0-9_-]+)/g)) {
+        if (el.getAttribute('id') !== id) return false;
+    }
+    for (const [, cls] of token.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+        if (!el.className.split(/\s+/).includes(cls)) return false;
+    }
+    for (const [, attr, op, val, flags] of token.matchAll(/\[([a-zA-Z0-9_-]+)(?:([*^$]?=)"([^"]*)"(?:\s+(i))?)?\]/g)) {
+        const actual = el.getAttribute(attr);
+        if (actual === null) return false;
+        if (op) {
+            const a = flags === 'i' ? actual.toLowerCase() : actual;
+            const v = flags === 'i' ? val.toLowerCase() : val;
+            if (op === '=' && a !== v) return false;
+            if (op === '*=' && !a.includes(v)) return false;
+            if (op === '^=' && !a.startsWith(v)) return false;
+            if (op === '$=' && !a.endsWith(v)) return false;
+        }
+    }
+    return true;
+}
+
+function matchesSelector(el, selList) {
+    return String(selList).split(',').some(part => matchSingle(el, part));
+}
+
+function runInjected(root, message, mode, platform, url = 'https://claude.ai/chat/1') {
+    const doc = {
+        querySelectorAll: s => root.querySelectorAll(s),
+        querySelector: s => root.querySelector(s),
+        createRange: () => ({ selectNodeContents() {} }),
+        execCommand: (_cmd, _ui, text) => {
+            const ed = root.querySelector('[contenteditable="true"]');
+            if (ed) { ed.textContent = text; ed.innerText = text; return true; }
+            return false;
+        }
+    };
+    const ctx = vm.createContext({
+        document: doc,
+        window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+        location: { href: url, pathname: new URL(url).pathname },
+        getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+        HTMLTextAreaElement: class {},
+        HTMLInputElement: class {},
+        InputEvent: class { constructor(t) { this.type = t; } },
+        Event: class { constructor(t) { this.type = t; } },
+        setTimeout: fn => fn(),
+        Date, innerWidth: 1200, innerHeight: 800
+    });
+    const fn = vm.runInContext(`(${actSource})`, ctx);
+    return fn(message, mode, platform);
+}
+
+test('Claude adapter detects 5-hour limit banner, submits "proceed" / "hi", and verifies delivery', async () => {
+    const root = new FakeEl('body');
+    const main = root.append(new FakeEl('main'));
+    main.append(new FakeEl('div', { 'data-testid': 'user-message' }, 'Refactor auth'));
+    const banner = main.append(new FakeEl('div', { role: 'alert' }, '5-hour limit reached - resets 4:30 PM'));
+    const fieldset = main.append(new FakeEl('fieldset'));
+    const editor = fieldset.append(new FakeEl('div', { class: 'ProseMirror', contenteditable: 'true', role: 'textbox' }));
+    const sendBtn = fieldset.append(new FakeEl('button', { 'aria-label': 'Send Message' }));
+
+    const scan = await runInjected(root, '', 'rate_limit_check', 'claude', 'https://claude.ai/code/session-1');
+    assert.equal(scan.code, 'RATE_LIMITED');
+    assert.match(scan.bannerText, /5-hour limit reached/i);
+    assert.equal(scan.userMessageCount, 1);
+
+    // After reset, banner clears and Send appends user message
+    banner._visible = false;
+    sendBtn.addEventListener('click', () => {
+        const txt = editor.textContent;
+        editor.textContent = '';
+        editor.innerText = '';
+        main.append(new FakeEl('div', { 'data-testid': 'user-message' }, txt));
+    });
+    const sent = await runInjected(root, 'proceed', 'proceed', 'claude', 'https://claude.ai/code/session-1');
+    assert.equal(sent.code, 'SENT');
+
+    const verified = await runInjected(root, 'proceed', 'verify', 'claude', 'https://claude.ai/code/session-1');
+    assert.equal(verified.code, 'DELIVERY_CONFIRMED');
+});
+
+test('Gemini adapter detects rate limit banner, sends "hi" via .ql-editor and .send-button, and respects BUSY state', async () => {
+    const root = new FakeEl('body');
+    const main = root.append(new FakeEl('main'));
+    const inputArea = main.append(new FakeEl('input-area-v2'));
+    const rich = inputArea.append(new FakeEl('rich-textarea'));
+    const editor = rich.append(new FakeEl('div', { class: 'ql-editor', contenteditable: 'true', role: 'textbox' }));
+    const sendBtn = inputArea.append(new FakeEl('button', { class: 'send-button', 'aria-label': 'Send message' }));
+
+    sendBtn.addEventListener('click', () => {
+        const txt = editor.textContent;
+        editor.textContent = '';
+        editor.innerText = '';
+        main.append(new FakeEl('user-query', {}, txt));
+    });
+
+    const sent = await runInjected(root, 'hi', 'ping', 'gemini', 'https://gemini.google.com/app/abc');
+    assert.equal(sent.code, 'SENT');
+
+    // While Gemini is generating (stop button visible), returns BUSY
+    inputArea.append(new FakeEl('button', { class: 'stop-button', 'aria-label': 'Stop response' }));
+    const busyRes = await runInjected(root, 'hi', 'ping', 'gemini', 'https://gemini.google.com/app/abc');
+    assert.equal(busyRes.code, 'BUSY');
+});
+
+test('ChatGPT adapter ignores limit text inside conversation turns and confirms SENT cleanly', async () => {
+    const root = new FakeEl('body');
+    const main = root.append(new FakeEl('main'));
+    const turn = main.append(new FakeEl('div', { 'data-message-author-role': 'assistant' }));
+    turn.append(new FakeEl('div', { role: 'alert' }, '5-hour limit reached - resets 4:30 PM'));
+    const form = main.append(new FakeEl('form', { 'data-chatgpt-composer': 'true' }));
+    const editor = form.append(new FakeEl('div', { id: 'prompt-textarea', contenteditable: 'true' }));
+    const sendBtn = form.append(new FakeEl('button', { 'data-testid': 'send-button' }));
+
+    const scan = await runInjected(root, '', 'rate_limit_check', 'chatgpt', 'https://chatgpt.com/c/1');
+    assert.equal(scan.code, 'NOT_RATE_LIMITED');
+
+    sendBtn.addEventListener('click', () => {
+        editor.textContent = '';
+        editor.innerText = '';
+    });
+    const sent = await runInjected(root, 'hi', 'ping', 'chatgpt', 'https://chatgpt.com/c/1');
+    assert.equal(sent.code, 'SENT');
+});

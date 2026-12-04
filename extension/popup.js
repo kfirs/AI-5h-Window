@@ -1,0 +1,549 @@
+import { PLATFORMS, PLATFORM_IDS, detectPlatformFromUrl, getPlatform } from './core.js';
+import { countdownView, countdownText } from './timers.js';
+
+const $ = id => document.getElementById(id);
+
+const LOG_META = {
+    PROCEED_SENT: ['Sent "proceed"', 'ok'],
+    PING_SENT: ['Sent "hi"', 'ok'],
+    QUEUED_ADDED: ['Queued message', 'info'],
+    QUEUED_SENT: ['Sent queued message', 'ok'],
+    QUEUED_PAUSED: ['Queue paused (rate limit)', 'warn'],
+    QUEUED_SKIPPED: ['Queued message skipped', 'warn'],
+    QUEUED_BLOCKED: ['Queued message failed', 'err'],
+    SYNCED: ['Timer synced', 'ok'],
+    SCANNED: ['Scanned tabs', 'info'],
+    WAITING: ['Waiting / retrying', 'warn'],
+    RELOADED: ['Reloaded paused tab', 'warn'],
+    PERMISSION_REQUIRED: ['Permission required', 'err'],
+    BLOCKED: ['Action failed', 'err'],
+    ERROR: ['Error', 'err']
+};
+
+let state = null;
+let windowId = null;
+let activePlatform = 'chatgpt';
+let busy = false;
+let refreshTimer = null;
+
+function showFeedback(text, isError = false) {
+    const el = $('feedback');
+    el.hidden = !text;
+    el.textContent = text;
+    el.className = `feedback${isError ? ' error' : ''}`;
+}
+
+function formatTime(ts) {
+    if (!ts) return '—';
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function formatShortTime(ts) {
+    if (!ts) return '—';
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+async function call(type, params = {}) {
+    const res = await chrome.runtime.sendMessage({ type, platform: activePlatform, ...params });
+    if (!res?.ok) throw new Error(res?.error || 'Communication error');
+    return res.data;
+}
+
+async function resolveContext() {
+    const win = await chrome.windows.getCurrent();
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const resolvedWinId = Number.isInteger(win?.id) && win.type === 'normal'
+        ? win.id
+        : (Number.isInteger(tabs[0]?.windowId) ? tabs[0].windowId : null);
+    const detected = detectPlatformFromUrl(tabs[0]?.url || '');
+    const stored = await chrome.storage.local.get('activePlatform');
+    const initialPlatform = detected || (stored.activePlatform && stored.activePlatform in PLATFORMS ? stored.activePlatform : 'chatgpt');
+    return { windowId: resolvedWinId, initialPlatform };
+}
+
+function readSettingsForm() {
+    return {
+        windowMinutes: Number($('windowMinutes').value),
+        proceedMessage: $('proceedMessage').value,
+        pingMessage: $('pingMessage').value,
+        autoSyncFromBanner: $('autoSyncFromBanner').checked
+    };
+}
+
+function renderPlatformTabs() {
+    const summaries = state?.platformSummaries || {};
+    for (const btn of document.querySelectorAll('.platform-tab')) {
+        const p = btn.dataset.platform;
+        const selected = p === activePlatform;
+        btn.classList.toggle('active', selected);
+        btn.setAttribute('aria-selected', String(selected));
+        const dot = btn.querySelector('.p-dot');
+        if (dot) {
+            const s = summaries[p] || {};
+            dot.className = `p-dot${s.active ? ' busy' : s.running ? ' on' : ''}`;
+        }
+    }
+    const meta = getPlatform(activePlatform);
+    $('platformNote').textContent = meta.subtitle;
+    $('heroLabel').textContent = `${meta.name} · Next 5-hour reset`;
+    $('tabsHeading').textContent = `Open ${meta.name} Tabs`;
+    $('settingsSummary').textContent = `${meta.name} Settings`;
+}
+
+function renderTimer() {
+    if (!state) return;
+    const now = Date.now();
+    const view = countdownView(state, now);
+    const pausedCount = (state.monitor.rateLimitedTabs || []).length;
+    const queuedCount = (state.messageQueue || []).length;
+
+    $('timerCard').className = `hero-card ${view.kind}`;
+    $('countdown').textContent =
+        view.kind === 'countdown' ? countdownText(view.dueAt, now) :
+        view.kind === 'active' ? (state.monitor.queueDraining ? 'Sending queue…' : 'Checking…') :
+        view.kind === 'due' ? 'Due now' : 'Stopped';
+
+    $('dueTime').textContent =
+        view.kind === 'countdown' ? `Resets at ${formatTime(view.dueAt)}` : view.note;
+
+    const actionEl = $('nextAction');
+    actionEl.className = `hero-action${queuedCount > 0 || pausedCount > 0 ? ' paused' : ''}`;
+    if (state.monitor.queueDraining && queuedCount > 0) {
+        actionEl.textContent = `Sending queued messages one by one (${queuedCount} remaining)…`;
+    } else if (queuedCount > 0) {
+        actionEl.textContent = `${queuedCount} future message${queuedCount === 1 ? '' : 's'} queued → will send on reset`;
+    } else if (pausedCount > 0) {
+        actionEl.textContent = `${pausedCount} paused chat${pausedCount === 1 ? '' : 's'} waiting → will send "${state.settings.proceedMessage}"`;
+    } else {
+        actionEl.textContent = `No paused chats → will send "${state.settings.pingMessage}" to start next 5h window`;
+    }
+}
+
+function renderQueue() {
+    const allTabs = state.allTabs || [];
+    const queue = state.messageQueue || [];
+    const select = $('queueTarget');
+    const prevValue = select.value;
+
+    select.replaceChildren();
+    for (const tab of allTabs) {
+        const opt = document.createElement('option');
+        opt.value = String(tab.id);
+        opt.textContent = tab.isCurrentWindow ? tab.title : `Win ${tab.windowNumber} · ${tab.title}`;
+        select.append(opt);
+    }
+    const newChatOpt = document.createElement('option');
+    newChatOpt.value = 'new_chat';
+    newChatOpt.textContent = `+ New ${getPlatform(activePlatform).name} chat`;
+    select.append(newChatOpt);
+
+    if ([...select.options].some(o => o.value === prevValue)) {
+        select.value = prevValue;
+    }
+
+    $('queueCount').textContent = `(${queue.length})`;
+    $('clearQueueBtn').hidden = queue.length === 0;
+
+    const tabLookup = new Map(allTabs.map(t => [t.id, t]));
+    const list = $('queueList');
+    list.replaceChildren();
+
+    if (!queue.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = 'No queued messages yet.';
+        list.append(empty);
+        return;
+    }
+
+    queue.forEach((item, index) => {
+        const row = document.createElement('div');
+        row.className = 'queue-item';
+
+        const body = document.createElement('div');
+        body.className = 'queue-item-body';
+
+        const meta = document.createElement('div');
+        meta.className = 'queue-item-meta';
+
+        const idx = document.createElement('span');
+        idx.className = 'queue-index';
+        idx.textContent = `${index + 1}.`;
+
+        const targetPill = document.createElement('span');
+        targetPill.className = 'pill target';
+        const liveTab = item.targetTabId !== null ? tabLookup.get(item.targetTabId) : null;
+        if (item.targetTabId === null) {
+            targetPill.textContent = 'New chat';
+        } else if (liveTab) {
+            targetPill.textContent = liveTab.isCurrentWindow ? liveTab.title : `Win ${liveTab.windowNumber} · ${liveTab.title}`;
+        } else {
+            targetPill.textContent = `${item.targetTitle} (closed?)`;
+        }
+        targetPill.title = targetPill.textContent;
+        meta.append(idx, targetPill);
+
+        if (item.status === 'verifying') {
+            const v = document.createElement('span');
+            v.className = 'pill verifying';
+            v.textContent = 'Verifying';
+            meta.append(v);
+        }
+
+        const text = document.createElement('div');
+        text.className = 'queue-text';
+        text.textContent = item.text;
+        text.title = item.text;
+
+        body.append(meta, text);
+
+        const actions = document.createElement('div');
+        actions.className = 'queue-actions';
+
+        const up = document.createElement('button');
+        up.className = 'icon-btn';
+        up.textContent = '↑';
+        up.title = 'Move up';
+        up.disabled = busy || index === 0;
+        up.addEventListener('click', () => runAction(() => call('MOVE_QUEUED_MESSAGE', { id: item.id, direction: 'up' }), ''));
+
+        const down = document.createElement('button');
+        down.className = 'icon-btn';
+        down.textContent = '↓';
+        down.title = 'Move down';
+        down.disabled = busy || index === queue.length - 1;
+        down.addEventListener('click', () => runAction(() => call('MOVE_QUEUED_MESSAGE', { id: item.id, direction: 'down' }), ''));
+
+        const del = document.createElement('button');
+        del.className = 'icon-btn del';
+        del.textContent = '×';
+        del.title = 'Remove';
+        del.disabled = busy;
+        del.addEventListener('click', () => runAction(() => call('REMOVE_QUEUED_MESSAGE', { id: item.id }), 'Removed queued message.'));
+
+        actions.append(up, down, del);
+        row.append(body, actions);
+        list.append(row);
+    });
+}
+
+function renderTabs() {
+    const meta = getPlatform(activePlatform);
+    const tabs = state.tabs || [];
+    const pausedIds = new Set((state.monitor.rateLimitedTabs || []).map(t => t.tabId));
+    const pingTabId = state.monitor.pingTabId;
+
+    $('tabCount').textContent = `(${tabs.length})`;
+    const list = $('tabList');
+    list.replaceChildren();
+
+    if (!tabs.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = `No ${meta.name} tabs open.`;
+        list.append(empty);
+    } else {
+        for (const tab of tabs) {
+            const row = document.createElement('div');
+            row.className = 'tab-row';
+
+            const info = document.createElement('div');
+            info.className = 'tab-info';
+            const title = document.createElement('div');
+            title.className = 'tab-title';
+            const displayTitle = tab.isCurrentWindow === false ? `Win ${tab.windowNumber} · ${tab.title}` : tab.title;
+            title.textContent = displayTitle;
+            title.title = displayTitle;
+            info.append(title);
+
+            const isPaused = pausedIds.has(tab.id);
+            const isPing = pingTabId === tab.id;
+            if (isPaused || isPing) {
+                const pills = document.createElement('div');
+                pills.className = 'pills';
+                if (isPaused) {
+                    const p = document.createElement('span');
+                    p.className = 'pill paused';
+                    p.textContent = 'Paused (rate limit)';
+                    pills.append(p);
+                }
+                if (isPing) {
+                    const p = document.createElement('span');
+                    p.className = 'pill ping';
+                    p.textContent = 'Ping tab';
+                    pills.append(p);
+                }
+                info.append(pills);
+            }
+
+            const btn = document.createElement('button');
+            btn.className = `tab-btn${isPing ? ' active' : ''}`;
+            btn.textContent = isPing ? 'Ping ✓' : 'Set Ping';
+            btn.addEventListener('click', () => runAction(
+                () => call('SET_PING_TAB', { tabId: isPing ? null : tab.id }),
+                isPing ? 'Cleared dedicated ping tab.' : `Set "${tab.title}" as ping tab.`
+            ));
+
+            row.append(info, btn);
+            list.append(row);
+        }
+    }
+
+    const pingTab = tabs.find(t => t.id === pingTabId);
+    $('pingHint').textContent = pingTab
+        ? `Ping tab for "hi": "${pingTab.title}"`
+        : `No ping tab selected — will reuse an existing open ${meta.name} tab for "hi".`;
+}
+
+function renderLogs(logs) {
+    const root = $('logList');
+    root.replaceChildren();
+    if (!logs || !logs.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = 'No activity yet';
+        root.append(empty);
+        return;
+    }
+    for (const entry of logs.slice(0, 20)) {
+        const [title, cls] = LOG_META[entry.code] || [entry.code, 'info'];
+        const item = document.createElement('div');
+        item.className = 'log-item';
+        const top = document.createElement('div');
+        top.className = `log-top ${cls}`;
+        const label = document.createElement('span');
+        label.textContent = title;
+        const time = document.createElement('span');
+        time.className = 'log-time';
+        time.textContent = formatShortTime(entry.timestamp);
+        top.append(label, time);
+        const detail = document.createElement('div');
+        detail.className = 'log-detail';
+        detail.textContent = entry.detail || '';
+        item.append(top, detail);
+        root.append(item);
+    }
+}
+
+function render(nextState, syncForm = false) {
+    state = nextState;
+    const running = state.monitor.running;
+    const active = (state.monitor.cycle && ['running', 'retrying', 'verifying'].includes(state.monitor.cycle.status)) || state.monitor.queueDraining;
+
+    $('stateBadge').textContent = state.monitor.queueDraining ? 'Draining' : active ? 'Checking' : running ? 'Running' : 'Stopped';
+    $('stateBadge').className = `badge ${running || active ? 'on' : 'off'}`;
+    $('startBtn').disabled = busy || running;
+    $('stopBtn').disabled = busy || (!running && !active);
+    $('runNowBtn').disabled = busy;
+    $('scanBtn').disabled = busy;
+    $('syncBtn').disabled = busy;
+    $('saveBtn').disabled = busy;
+    $('addQueueBtn').disabled = busy;
+
+    if (syncForm) {
+        $('windowMinutes').value = state.settings.windowMinutes;
+        $('proceedMessage').value = state.settings.proceedMessage;
+        $('pingMessage').value = state.settings.pingMessage;
+        $('autoSyncFromBanner').checked = state.settings.autoSyncFromBanner;
+    }
+
+    renderPlatformTabs();
+    renderTimer();
+    renderQueue();
+    renderTabs();
+    if (Array.isArray(state.logs)) renderLogs(state.logs);
+}
+
+async function checkHostPermissions() {
+    if (!chrome.permissions?.contains) return;
+    const meta = getPlatform(activePlatform);
+    try {
+        const granted = await chrome.permissions.contains({ origins: [meta.checkOrigin] });
+        $('permText').innerHTML = `Site access to <strong>${meta.domainsLabel}</strong> is not granted.`;
+        $('permBanner').hidden = granted;
+    } catch { /* ignore */ }
+}
+
+async function refresh(syncForm = false) {
+    const data = await call('GET_STATUS', { windowId, includeLogs: true });
+    render(data, syncForm);
+    await checkHostPermissions();
+}
+
+async function switchPlatform(nextPlatform) {
+    if (!(nextPlatform in PLATFORMS) || nextPlatform === activePlatform) return;
+    activePlatform = nextPlatform;
+    showFeedback('');
+    await call('SET_ACTIVE_PLATFORM');
+    await refresh(true);
+}
+
+async function runAction(fn, message) {
+    if (busy) return;
+    busy = true;
+    for (const id of ['startBtn', 'stopBtn', 'runNowBtn', 'scanBtn', 'syncBtn', 'saveBtn', 'addQueueBtn']) $(id).disabled = true;
+    showFeedback('');
+    try {
+        const result = await fn();
+        const msg = typeof message === 'function' ? message(result) : message;
+        if (msg) showFeedback(msg);
+    } catch (error) {
+        showFeedback(error.message, true);
+    } finally {
+        busy = false;
+        await refresh(false);
+    }
+}
+
+for (const btn of document.querySelectorAll('.platform-tab')) {
+    btn.addEventListener('click', () => {
+        switchPlatform(btn.dataset.platform).catch(err => showFeedback(err.message, true));
+    });
+}
+
+async function submitQueuedMessage() {
+    const text = $('queueInput').value.trim();
+    if (!text) return showFeedback('Type a message to add to the queue.', true);
+    const targetVal = $('queueTarget').value;
+    const targetTabId = targetVal === 'new_chat' || !targetVal ? null : Number(targetVal);
+    await runAction(async () => {
+        const res = await call('ADD_QUEUED_MESSAGE', { windowId, text, targetTabId, targetWindowId: windowId });
+        $('queueInput').value = '';
+        return res;
+    }, res => `Queued for ${getPlatform(activePlatform).name} (${res.count} total).`);
+}
+
+$('addQueueBtn').addEventListener('click', submitQueuedMessage);
+$('queueInput').addEventListener('keydown', event => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        submitQueuedMessage();
+    }
+});
+$('clearQueueBtn').addEventListener('click', () => runAction(
+    () => call('CLEAR_QUEUE'),
+    'Cleared all queued messages.'
+));
+
+$('startBtn').addEventListener('click', () => runAction(
+    () => call('START', { settings: readSettingsForm() }),
+    `${getPlatform(activePlatform).name} 5-hour timer started.`
+));
+
+$('stopBtn').addEventListener('click', () => runAction(
+    () => call('STOP'),
+    `${getPlatform(activePlatform).name} timer stopped.`
+));
+
+$('runNowBtn').addEventListener('click', () => runAction(
+    () => call('RUN_NOW'),
+    res => {
+        if (res?.action === 'queued' && res.sentCount) {
+            return res.remainingQueue
+                ? `Sent ${res.queueSent} queued message(s); ${res.remainingQueue} more will send as replies finish.`
+                : `Sent ${res.queueSent} queued message(s).`;
+        }
+        if (res?.action === 'proceed' && res.sentCount) return `Sent "${state.settings.proceedMessage}" to ${res.sentCount} paused chat(s).`;
+        if (res?.action === 'ping' && res.sentCount) return `No paused chats or queued messages — sent "${state.settings.pingMessage}" to start the 5h window.`;
+        if (res?.status === 'retrying' || res?.status === 'verifying') return 'Still waiting — retrying automatically in 30s.';
+        return 'Check completed — see Recent Activity.';
+    }
+));
+
+$('scanBtn').addEventListener('click', () => runAction(
+    () => call('SCAN_NOW'),
+    res => {
+        const n = res?.pausedTabs?.length || 0;
+        const synced = res?.syncedTo ? ` Synced reset to ${formatShortTime(res.syncedTo)}.` : '';
+        return n ? `Found ${n} paused chat(s).${synced}` : `Scanned ${res?.scanned || 0} tab(s) — none paused.`;
+    }
+));
+
+function updateSyncModeUI() {
+    const isIn = $('syncMode').value === 'in';
+    $('syncInGroup').hidden = !isIn;
+    $('syncTime').hidden = isIn;
+}
+
+$('syncMode').addEventListener('change', updateSyncModeUI);
+updateSyncModeUI();
+
+function submitSync() {
+    if ($('syncMode').value === 'in') {
+        const hRaw = $('syncHours').value.trim();
+        const mRaw = $('syncMins').value.trim();
+        const hours = hRaw === '' ? 0 : Number(hRaw);
+        const mins = mRaw === '' ? 0 : Number(mRaw);
+        const totalMinutes = Math.round(hours * 60 + mins);
+        if (!Number.isFinite(hours) || !Number.isFinite(mins) || hours < 0 || mins < 0 || totalMinutes < 1) {
+            return showFeedback('Enter remaining hours and/or minutes (e.g. 2h 0m).', true);
+        }
+        const label = hours && mins ? `${hours}h ${mins}m` : hours ? `${hours}h` : `${mins}m`;
+        return runAction(async () => {
+            const res = await call('SET_NEXT_RESET', { remainingMinutes: totalMinutes });
+            $('syncHours').value = '';
+            $('syncMins').value = '';
+            return res;
+        }, res => `${getPlatform(activePlatform).name} timer running — next reset in ${label} (${formatShortTime(res.nextResetAt)}).`);
+    }
+    const raw = $('syncTime').value;
+    if (!/^\d{2}:\d{2}$/.test(raw)) return showFeedback('Pick a reset time (HH:MM) first.', true);
+    const [h, m] = raw.split(':').map(Number);
+    const target = new Date();
+    target.setSeconds(0, 0);
+    target.setHours(h, m, 0, 0);
+    if (target.getTime() <= Date.now()) target.setDate(target.getDate() + 1);
+    return runAction(
+        () => call('SET_NEXT_RESET', { dueAt: target.getTime() }),
+        `${getPlatform(activePlatform).name} timer running — next reset at ${formatShortTime(target.getTime())}.`
+    );
+}
+
+$('syncBtn').addEventListener('click', submitSync);
+for (const id of ['syncHours', 'syncMins', 'syncTime']) {
+    $(id).addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            submitSync();
+        }
+    });
+}
+
+$('saveBtn').addEventListener('click', () => runAction(
+    () => call('SAVE_SETTINGS', { settings: readSettingsForm() }),
+    `${getPlatform(activePlatform).name} settings saved.`
+));
+
+$('clearLogsBtn').addEventListener('click', () => runAction(
+    () => call('CLEAR_LOGS'),
+    'Activity log cleared.'
+));
+
+setInterval(renderTimer, 1000);
+
+$('grantPermBtn').addEventListener('click', async () => {
+    const meta = getPlatform(activePlatform);
+    try {
+        const ok = await chrome.permissions.request({ origins: [...meta.origins] });
+        $('permBanner').hidden = ok;
+        showFeedback(ok ? `${meta.name} site access granted.` : 'Permission was not granted — check Site Access in extension settings.', !ok);
+    } catch (err) {
+        showFeedback(err?.message || 'Could not request permission.', true);
+    }
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (changes.platformMonitors || changes.platformQueues || changes[`logIndex:${activePlatform}`]) {
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => refresh(false).catch(console.error), 250);
+    }
+});
+
+resolveContext()
+    .then(async ctx => {
+        windowId = ctx.windowId;
+        activePlatform = ctx.initialPlatform;
+        await refresh(true);
+    })
+    .catch(err => showFeedback(err.message, true));

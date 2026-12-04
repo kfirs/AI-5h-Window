@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI 5h Window</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="AI 5h Window" class="brand-logo" width="32" height="32">
+      <div>
+        <h1>AI 5h Window</h1>
+        <p id="headerSub">Auto <code>proceed</code> / <code>hi</code> on reset</p>
+      </div>
+    </div>
+    <span id="stateBadge" class="badge off">Stopped</span>
+  </header>
+
+  <nav class="platform-tabs" role="tablist" aria-label="AI Platform">
+    <button class="platform-tab active" data-platform="chatgpt" role="tab" aria-selected="true">
+      <span class="p-dot" data-dot="chatgpt"></span>ChatGPT
+    </button>
+    <button class="platform-tab" data-platform="claude" role="tab" aria-selected="false">
+      <span class="p-dot" data-dot="claude"></span>Claude
+    </button>
+    <button class="platform-tab" data-platform="gemini" role="tab" aria-selected="false">
+      <span class="p-dot" data-dot="gemini"></span>Gemini
+    </button>
+  </nav>
+
+  <main>
+    <div id="platformNote" class="platform-note"></div>
+    <div id="permBanner" class="perm-banner" hidden>
+      <span id="permText">Site access is not granted.</span>
+      <button id="grantPermBtn" class="btn primary small">Grant Access</button>
+    </div>
+    <div id="feedback" class="feedback" role="status" aria-live="polite" hidden></div>
+
+    <section class="hero-card" id="timerCard">
+      <div class="hero-label" id="heroLabel">Next 5-hour reset</div>
+      <div id="countdown" class="hero-timer">—</div>
+      <div id="dueTime" class="hero-due">Click Start to begin the 5-hour timer</div>
+      <div id="nextAction" class="hero-action">Checking open tabs…</div>
+    </section>
+
+    <div class="btn-row">
+      <button id="startBtn" class="btn primary">Start</button>
+      <button id="stopBtn" class="btn secondary" disabled>Stop</button>
+    </div>
+    <button id="runNowBtn" class="btn outline full">Run Check Now (proceed / hi)</button>
+
+    <div class="sync-bar">
+      <select id="syncMode" class="sync-mode" aria-label="Sync mode">
+        <option value="in">Reset in</option>
+        <option value="at">Reset at</option>
+      </select>
+      <div id="syncInGroup" class="sync-in-group">
+        <input id="syncHours" type="number" min="0" max="24" step="1" placeholder="2" aria-label="Hours remaining">
+        <span>h</span>
+        <input id="syncMins" type="number" min="0" max="59" step="1" placeholder="0" aria-label="Minutes remaining">
+        <span>m</span>
+      </div>
+      <input id="syncTime" type="time" aria-label="Next 5-hour reset time" hidden>
+      <button id="syncBtn" class="btn outline small">Sync</button>
+    </div>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Future Messages <span id="queueCount" class="muted">(0)</span></h2>
+        <button id="clearQueueBtn" class="link-btn" hidden>Clear</button>
+      </div>
+      <div class="queue-compose">
+        <select id="queueTarget" aria-label="Target tab or window"></select>
+        <div class="queue-input-row">
+          <textarea id="queueInput" rows="2" maxlength="20000" placeholder="Message to send when 5h limit expires (Ctrl+Enter to add)…"></textarea>
+          <button id="addQueueBtn" class="btn primary small">Add</button>
+        </div>
+      </div>
+      <div id="queueList" class="queue-list">
+        <div class="empty">No queued messages yet.</div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2><span id="tabsHeading">Open Tabs</span> <span id="tabCount" class="muted">(0)</span></h2>
+        <button id="scanBtn" class="link-btn">Scan now</button>
+      </div>
+      <div id="tabList" class="tab-list">
+        <div class="empty">Loading tabs…</div>
+      </div>
+      <div id="pingHint" class="hint">No ping tab selected — will reuse an existing open tab for "hi".</div>
+    </section>
+
+    <details class="settings-box">
+      <summary id="settingsSummary">Settings</summary>
+      <div class="settings-body">
+        <div class="grid-2">
+          <label>Window (minutes)
+            <input id="windowMinutes" type="number" min="1" max="10080" step="1" value="300">
+          </label>
+          <label>Paused chat message
+            <input id="proceedMessage" type="text" maxlength="1000" value="proceed" spellcheck="false">
+          </label>
+          <label>Idle kickoff message
+            <input id="pingMessage" type="text" maxlength="1000" value="hi" spellcheck="false">
+          </label>
+        </div>
+        <label class="checkbox-row">
+          <input id="autoSyncFromBanner" type="checkbox" checked>
+          <span>Auto-sync timer if rate-limit banner shows a reset time</span>
+        </label>
+        <button id="saveBtn" class="btn outline full">Save Settings</button>
+      </div>
+    </details>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Recent Activity</h2>
+        <button id="clearLogsBtn" class="link-btn">Clear</button>
+      </div>
+      <div id="logList" class="log-list">
+        <div class="empty">No activity yet</div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

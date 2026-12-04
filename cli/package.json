@@ -1,0 +1,12 @@
+{
+  "name": "ai-5h-cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "ai-5h": "./ai-5h-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

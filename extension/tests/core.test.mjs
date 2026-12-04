@@ -1,0 +1,63 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+    PLATFORMS, PLATFORM_IDS, DEFAULT_SETTINGS, MINUTE_MS,
+    normalizePlatform, detectPlatformFromUrl, isPlatformUrl,
+    alarmNameForPlatform, platformFromAlarmName,
+    normalizeSettings, isWindowResetDue, parseRateLimitResetAt,
+    applySettings, tabInjectionArgs
+} from '../core.js';
+
+test('supports ChatGPT, Claude (including Claude Code web), and Gemini URLs accurately', () => {
+    assert.deepEqual(PLATFORM_IDS, ['chatgpt', 'claude', 'gemini']);
+    assert.equal(detectPlatformFromUrl('https://chatgpt.com/c/123'), 'chatgpt');
+    assert.equal(detectPlatformFromUrl('https://chat.openai.com/'), 'chatgpt');
+    assert.equal(detectPlatformFromUrl('https://claude.ai/chat/abc'), 'claude');
+    assert.equal(detectPlatformFromUrl('https://claude.ai/code/session-1'), 'claude');
+    assert.equal(detectPlatformFromUrl('https://gemini.google.com/app/xyz'), 'gemini');
+
+    assert.equal(detectPlatformFromUrl('http://claude.ai/chat/abc'), null);
+    assert.equal(detectPlatformFromUrl('https://evil-claude.ai/'), null);
+    assert.equal(detectPlatformFromUrl('https://example.com/'), null);
+
+    assert.equal(isPlatformUrl('https://claude.ai/code', 'claude'), true);
+    assert.equal(isPlatformUrl('https://claude.ai/code', 'chatgpt'), false);
+    assert.equal(normalizePlatform('CLAUDE'), 'claude');
+    assert.equal(normalizePlatform('unknown'), 'chatgpt');
+});
+
+test('alarm names round-trip per platform cleanly', () => {
+    for (const id of PLATFORM_IDS) {
+        assert.equal(platformFromAlarmName(alarmNameForPlatform(id)), id);
+    }
+    assert.equal(platformFromAlarmName('other:chatgpt'), null);
+    assert.equal(platformFromAlarmName('ai-5h-window-cycle:bogus'), null);
+});
+
+test('parseRateLimitResetAt parses ChatGPT, Claude, and Gemini banner formats', () => {
+    const base = new Date(2026, 4, 10, 12, 0, 0, 0).getTime();
+    assert.equal(parseRateLimitResetAt('Your limit resets in 2 hours and 15 minutes.', base), base + 135 * MINUTE_MS);
+    assert.equal(parseRateLimitResetAt('5-hour limit reached - resets 3:45 PM', base), new Date(2026, 4, 10, 15, 45, 0, 0).getTime());
+    assert.equal(parseRateLimitResetAt("You've hit your session limit · resets 2pm", base), new Date(2026, 4, 10, 14, 0, 0, 0).getTime());
+    assert.equal(parseRateLimitResetAt('Please try again after 15:30', base), new Date(2026, 4, 10, 15, 30, 0, 0).getTime());
+    assert.equal(parseRateLimitResetAt('No time mentioned here', base), null);
+});
+
+test('settings normalization, reset due check, applySettings, and injection args work safely', () => {
+    assert.deepEqual(normalizeSettings(), DEFAULT_SETTINGS);
+    assert.equal(isWindowResetDue({ running: true, nextResetAt: 1000 }, 1000), true);
+    assert.equal(isWindowResetDue({ running: false, nextResetAt: 1000 }, 2000), false);
+    assert.equal(isWindowResetDue({ running: false, cycle: { status: 'verifying', retryAt: 1500 } }, 1500), true);
+
+    const unchanged = applySettings({ running: true, nextResetAt: 5000, settings: DEFAULT_SETTINGS }, { ...DEFAULT_SETTINGS, pingMessage: 'ping' }, 1000);
+    assert.equal(unchanged.timerUpdated, false);
+    assert.equal(unchanged.monitor.nextResetAt, 5000);
+
+    const changed = applySettings({ running: true, nextResetAt: 5000, settings: DEFAULT_SETTINGS }, { ...DEFAULT_SETTINGS, windowMinutes: 180 }, 1000);
+    assert.equal(changed.timerUpdated, true);
+    assert.equal(changed.monitor.nextResetAt, 1000 + 180 * MINUTE_MS);
+
+    assert.deepEqual(tabInjectionArgs('hi', 'ping', 'claude'), ['hi', 'ping', 'claude']);
+    assert.deepEqual(tabInjectionArgs(null, 'invalid', 'gemini'), ['', 'rate_limit_check', 'gemini']);
+    assert.equal(PLATFORMS.claude.newChatUrl, 'https://claude.ai/new');
+});

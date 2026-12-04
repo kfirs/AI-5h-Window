@@ -1,0 +1,1426 @@
+import {
+    ALARM_NAME, MINUTE_MS, PLATFORMS, PLATFORM_IDS, DEFAULT_SETTINGS,
+    normalizePlatform, getPlatform, alarmNameForPlatform, platformFromAlarmName,
+    isPlatformUrl, normalizeSettings, isWindowResetDue, parseRateLimitResetAt,
+    applySettings, tabInjectionArgs, runWithConcurrency, withTimeout
+} from './core.js';
+import { MAX_LOGS_PER_SCOPE, DISPLAY_LOG_LIMIT, logIndexKey, logEntryKey } from './logs.js';
+
+const busyPlatforms = new Set();
+let writeQueue = Promise.resolve();
+const SCAN_PARALLELISM = 4;
+const TAB_TIMEOUT_MS = 25_000;
+const RETRY_MS = 30_000;
+const MAX_RETRIES = 10;
+const MAX_VERIFY_RETRIES = 8;
+const PASSIVE_SCAN_MS = 5 * MINUTE_MS;
+const QUEUE_TAB_COOLDOWN_MS = 15_000;
+
+function serializeWrite(callback) {
+    const task = writeQueue.catch(() => {}).then(callback);
+    writeQueue = task.catch(() => {});
+    return task;
+}
+
+async function readPlatformLogs(platformId, limit = DISPLAY_LOG_LIMIT) {
+    const p = normalizePlatform(platformId);
+    const indexKey = logIndexKey(p);
+    const indexData = await chrome.storage.local.get(indexKey);
+    const keys = Array.isArray(indexData[indexKey]) ? indexData[indexKey].slice(0, limit) : [];
+    if (!keys.length) return [];
+    const records = await chrome.storage.local.get(keys);
+    return keys.map(key => records[key]).filter(entry => entry && typeof entry === 'object');
+}
+
+async function appendPlatformLogs(platformId, entries) {
+    const p = normalizePlatform(platformId);
+    const indexKey = logIndexKey(p);
+    const indexData = await chrome.storage.local.get(indexKey);
+    const existingKeys = Array.isArray(indexData[indexKey]) ? indexData[indexKey] : [];
+    const validEntries = (Array.isArray(entries) ? entries : []).filter(e => e && typeof e === 'object').slice(0, MAX_LOGS_PER_SCOPE);
+    if (!validEntries.length) return;
+    const newKeys = validEntries.map(entry => logEntryKey(p, entry.timestamp || Date.now(), crypto.randomUUID()));
+    const nextKeys = [...newKeys, ...existingKeys].slice(0, MAX_LOGS_PER_SCOPE);
+    const evicted = existingKeys.slice(Math.max(0, MAX_LOGS_PER_SCOPE - newKeys.length));
+    const writes = { [indexKey]: nextKeys };
+    validEntries.forEach((entry, index) => { writes[newKeys[index]] = entry; });
+    await chrome.storage.local.set(writes);
+    if (evicted.length) await chrome.storage.local.remove(evicted);
+}
+
+async function clearPlatformLogs(platformId) {
+    const p = normalizePlatform(platformId);
+    const indexKey = logIndexKey(p);
+    const indexData = await chrome.storage.local.get(indexKey);
+    const keys = Array.isArray(indexData[indexKey]) ? indexData[indexKey] : [];
+    await chrome.storage.local.remove([indexKey, ...keys]);
+}
+
+async function logEvent(platformId, event) {
+    const p = normalizePlatform(platformId);
+    await serializeWrite(async () => {
+        await appendPlatformLogs(p, [{ timestamp: Date.now(), platform: p, ...event }]);
+    });
+}
+
+function emptyMonitor(settings = DEFAULT_SETTINGS) {
+    return { running: false, settings: normalizeSettings(settings) };
+}
+
+async function readAllState() {
+    const stored = await chrome.storage.local.get(['platformMonitors', 'platformQueues', 'platformSettings', 'monitor', 'messageQueue', 'settings', 'activePlatform']);
+    const legacySettings = normalizeSettings(stored.settings || DEFAULT_SETTINGS);
+    const rawMonitors = stored.platformMonitors && typeof stored.platformMonitors === 'object' ? stored.platformMonitors : {};
+    const rawQueues = stored.platformQueues && typeof stored.platformQueues === 'object' ? stored.platformQueues : {};
+    const rawSettings = stored.platformSettings && typeof stored.platformSettings === 'object' ? stored.platformSettings : {};
+
+    const platformMonitors = {};
+    const platformQueues = {};
+    const platformSettings = {};
+
+    for (const id of PLATFORM_IDS) {
+        const s = normalizeSettings(rawSettings[id] || (id === 'chatgpt' ? legacySettings : DEFAULT_SETTINGS));
+        platformSettings[id] = s;
+        const legacyMon = id === 'chatgpt' && !rawMonitors[id] && stored.monitor && typeof stored.monitor === 'object' ? stored.monitor : null;
+        const rawMon = rawMonitors[id] || legacyMon;
+        platformMonitors[id] = rawMon
+            ? { ...rawMon, settings: normalizeSettings(rawMon.settings || s) }
+            : emptyMonitor(s);
+        const legacyQueue = id === 'chatgpt' && !Array.isArray(rawQueues[id]) && Array.isArray(stored.messageQueue) ? stored.messageQueue : [];
+        platformQueues[id] = Array.isArray(rawQueues[id]) ? rawQueues[id] : legacyQueue;
+    }
+
+    const activePlatform = typeof stored.activePlatform === 'string' && stored.activePlatform in PLATFORMS
+        ? stored.activePlatform
+        : null;
+
+    return { platformMonitors, platformQueues, platformSettings, activePlatform };
+}
+
+async function savePlatformMonitor(platformId, updater) {
+    const p = normalizePlatform(platformId);
+    return serializeWrite(async () => {
+        const state = await readAllState();
+        const current = state.platformMonitors[p];
+        const updated = updater(current, state);
+        if (!updated) return null;
+        const nextMonitors = { ...state.platformMonitors, [p]: updated };
+        await chrome.storage.local.set({ platformMonitors: nextMonitors });
+        return updated;
+    });
+}
+
+async function savePlatformQueue(platformId, updater) {
+    const p = normalizePlatform(platformId);
+    return serializeWrite(async () => {
+        const state = await readAllState();
+        const next = updater(state.platformQueues[p], state);
+        if (!Array.isArray(next)) return state.platformQueues[p];
+        await chrome.storage.local.set({ platformQueues: { ...state.platformQueues, [p]: next } });
+        return next;
+    });
+}
+
+const platformTabs = async platformId => {
+    const p = normalizePlatform(platformId);
+    return (await chrome.tabs.query({})).filter(tab => isPlatformUrl(tab.url, p));
+};
+
+async function updateBadge(platformMonitors) {
+    const runningCount = PLATFORM_IDS.filter(id => platformMonitors?.[id]?.running).length;
+    const text = runningCount === 0 ? '' : runningCount === 1 ? '5h' : `${runningCount}x5h`;
+    await chrome.action.setBadgeText({ text });
+    if (runningCount > 0) await chrome.action.setBadgeBackgroundColor({ color: '#1b8a5a' });
+}
+
+async function ensurePlatformAlarm(platformId) {
+    const name = alarmNameForPlatform(platformId);
+    if (typeof chrome.alarms.get === 'function') {
+        const existing = await chrome.alarms.get(name);
+        if (existing) return;
+    }
+    await chrome.alarms.create(name, { delayInMinutes: 0.5, periodInMinutes: 0.5 });
+}
+
+async function cleanupPlatformAlarmIfIdle(platformId) {
+    const p = normalizePlatform(platformId);
+    await serializeWrite(async () => {
+        const state = await readAllState();
+        const monitor = state.platformMonitors[p];
+        const manualPending = monitor?.cycle?.manual && ['retrying', 'verifying'].includes(monitor.cycle.status);
+        if (monitor?.running || monitor?.queueDraining || manualPending) return;
+        await chrome.alarms.clear(alarmNameForPlatform(p));
+    });
+}
+
+async function startMonitor(platformId, rawSettings) {
+    const p = normalizePlatform(platformId);
+    return serializeWrite(async () => {
+        const settings = normalizeSettings(rawSettings);
+        const state = await readAllState();
+        const prev = state.platformMonitors[p];
+        const now = Date.now();
+        const keepExistingDue = Number.isFinite(prev?.nextResetAt) && prev.nextResetAt > now && prev.scheduleReason === 'manual_sync';
+        const monitor = {
+            running: true,
+            startedAt: now,
+            nextResetAt: keepExistingDue ? prev.nextResetAt : now + settings.windowMinutes * MINUTE_MS,
+            scheduleReason: keepExistingDue ? 'manual_sync' : 'started',
+            cycle: null,
+            queueDraining: false,
+            queueTabLastSentAt: {},
+            pingTabId: Number.isInteger(prev?.pingTabId) ? prev.pingTabId : null,
+            rateLimitedTabs: prev?.rateLimitedTabs && typeof prev.rateLimitedTabs === 'object' ? prev.rateLimitedTabs : {},
+            lastScanAt: 0,
+            settings
+        };
+        const platformMonitors = { ...state.platformMonitors, [p]: monitor };
+        const platformSettings = { ...state.platformSettings, [p]: settings };
+        await chrome.storage.local.set({ platformMonitors, platformSettings });
+        await chrome.alarms.create(alarmNameForPlatform(p), { delayInMinutes: 0.5, periodInMinutes: 0.5 });
+        await updateBadge(platformMonitors);
+        return { monitor };
+    });
+}
+
+async function stopMonitor(platformId) {
+    const p = normalizePlatform(platformId);
+    return serializeWrite(async () => {
+        const state = await readAllState();
+        const monitor = { ...state.platformMonitors[p], running: false, cycle: null, queueDraining: false };
+        const platformMonitors = { ...state.platformMonitors, [p]: monitor };
+        await chrome.alarms.clear(alarmNameForPlatform(p));
+        await chrome.storage.local.set({ platformMonitors });
+        await updateBadge(platformMonitors);
+        return { monitor };
+    });
+}
+
+async function saveSettings(platformId, rawSettings) {
+    const p = normalizePlatform(platformId);
+    return serializeWrite(async () => {
+        const state = await readAllState();
+        const settings = normalizeSettings(rawSettings);
+        const { monitor, timerUpdated } = applySettings(state.platformMonitors[p], settings, Date.now());
+        await chrome.storage.local.set({
+            platformMonitors: { ...state.platformMonitors, [p]: monitor },
+            platformSettings: { ...state.platformSettings, [p]: settings }
+        });
+        return { settings, timerUpdated, nextResetAt: monitor.nextResetAt || null };
+    });
+}
+
+async function setPingTab(platformId, tabId) {
+    const p = normalizePlatform(platformId);
+    const meta = getPlatform(p);
+    let normalized = null;
+    if (tabId !== null && tabId !== undefined && tabId !== '') {
+        const id = Number(tabId);
+        if (!Number.isInteger(id)) throw new Error('Invalid tab ID.');
+        const tab = await chrome.tabs.get(id);
+        if (!isPlatformUrl(tab.url, p)) throw new Error(`Selected tab is not a ${meta.name} tab.`);
+        normalized = id;
+    }
+    await savePlatformMonitor(p, current => ({ ...current, pingTabId: normalized }));
+    return { pingTabId: normalized };
+}
+
+async function setNextReset(platformId, { dueAt = null, remainingMinutes = null } = {}) {
+    const p = normalizePlatform(platformId);
+    const now = Date.now();
+    let targetAt = null;
+    if (Number.isFinite(Number(dueAt)) && Number(dueAt) > now) targetAt = Math.round(Number(dueAt));
+    else if (Number.isFinite(Number(remainingMinutes)) && Number(remainingMinutes) > 0) targetAt = now + Math.round(Number(remainingMinutes) * MINUTE_MS);
+    if (!targetAt) throw new Error('Please enter a valid future reset time.');
+    await serializeWrite(async () => {
+        const state = await readAllState();
+        const prev = state.platformMonitors[p];
+        const settings = normalizeSettings(prev.settings || state.platformSettings[p]);
+        const monitor = {
+            ...prev,
+            running: true,
+            startedAt: prev.startedAt || now,
+            nextResetAt: targetAt,
+            scheduleReason: 'manual_sync',
+            cycle: null,
+            pingTabId: Number.isInteger(prev.pingTabId) ? prev.pingTabId : null,
+            rateLimitedTabs: prev.rateLimitedTabs && typeof prev.rateLimitedTabs === 'object' ? prev.rateLimitedTabs : {},
+            settings
+        };
+        const platformMonitors = { ...state.platformMonitors, [p]: monitor };
+        await chrome.storage.local.set({ platformMonitors });
+        await chrome.alarms.create(alarmNameForPlatform(p), { delayInMinutes: 0.5, periodInMinutes: 0.5 });
+        await updateBadge(platformMonitors);
+    });
+    await logEvent(p, { code: 'SYNCED', title: '5h Timer', detail: `Timer started — next reset synced to ${new Date(targetAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` });
+    return { nextResetAt: targetAt, running: true };
+}
+
+async function addQueuedMessage(platformId, windowId, { text, targetTabId = null, targetWindowId = null } = {}) {
+    const p = normalizePlatform(platformId);
+    const meta = getPlatform(p);
+    const cleaned = String(text || '').trim();
+    if (!cleaned) throw new Error('Please enter a message to queue.');
+    if (cleaned.length > 20000) throw new Error('Message is too long (max 20,000 characters).');
+    let resolvedTabId = null;
+    let resolvedWindowId = Number.isInteger(Number(targetWindowId)) ? Number(targetWindowId) : (Number.isInteger(windowId) ? windowId : null);
+    let targetTitle = 'New chat';
+    if (targetTabId !== null && targetTabId !== undefined && targetTabId !== '' && targetTabId !== 'new_chat') {
+        const id = Number(targetTabId);
+        if (!Number.isInteger(id)) throw new Error('Invalid target tab.');
+        const tab = await chrome.tabs.get(id);
+        if (!isPlatformUrl(tab.url, p)) throw new Error(`Target tab must be a ${meta.name} tab.`);
+        resolvedTabId = tab.id;
+        resolvedWindowId = tab.windowId;
+        targetTitle = tab.title || meta.name;
+    }
+    const item = {
+        id: crypto.randomUUID(),
+        platform: p,
+        text: cleaned,
+        targetTabId: resolvedTabId,
+        targetWindowId: resolvedWindowId,
+        targetTitle,
+        createdAt: Date.now(),
+        status: 'queued',
+        tries: 0,
+        verifyTries: 0,
+        createdTabId: null,
+        reloadedOnce: false
+    };
+    const queue = await savePlatformQueue(p, current => [...current, item]);
+    const preview = cleaned.length > 50 ? `${cleaned.slice(0, 50)}…` : cleaned;
+    await logEvent(p, { tabId: resolvedTabId, title: targetTitle, code: 'QUEUED_ADDED', detail: `Queued for 5h reset: "${preview}"` });
+    return { item, count: queue.length };
+}
+
+async function removeQueuedMessage(platformId, id) {
+    const p = normalizePlatform(platformId);
+    const queue = await savePlatformQueue(p, current => current.filter(item => item.id !== id));
+    if (!queue.length) {
+        await savePlatformMonitor(p, current => ({ ...current, queueDraining: false }));
+        await cleanupPlatformAlarmIfIdle(p);
+    }
+    return { count: queue.length };
+}
+
+async function moveQueuedMessage(platformId, id, direction) {
+    const p = normalizePlatform(platformId);
+    const queue = await savePlatformQueue(p, current => {
+        const idx = current.findIndex(item => item.id === id);
+        if (idx < 0) return current;
+        const swapWith = direction === 'up' ? idx - 1 : idx + 1;
+        if (swapWith < 0 || swapWith >= current.length) return current;
+        const next = [...current];
+        [next[idx], next[swapWith]] = [next[swapWith], next[idx]];
+        return next;
+    });
+    return { count: queue.length };
+}
+
+async function clearQueue(platformId) {
+    const p = normalizePlatform(platformId);
+    await savePlatformQueue(p, () => []);
+    await savePlatformMonitor(p, current => ({ ...current, queueDraining: false }));
+    await cleanupPlatformAlarmIfIdle(p);
+    return { count: 0 };
+}
+
+async function getStatus(platformId, windowId, { includeLogs = true } = {}) {
+    const p = normalizePlatform(platformId);
+    const meta = getPlatform(p);
+    const state = await readAllState();
+    const monitor = state.platformMonitors[p];
+    if (monitor.running) {
+        await ensurePlatformAlarm(p);
+        await updateBadge(state.platformMonitors);
+    }
+    const everyTab = await platformTabs(p);
+    const currentWinId = Number.isInteger(windowId) ? windowId : null;
+    const windowOrder = [
+        ...(currentWinId !== null ? [currentWinId] : []),
+        ...new Set(everyTab.map(t => t.windowId).filter(id => id !== currentWinId))
+    ];
+    const windowNumbers = new Map(windowOrder.map((id, i) => [id, i + 1]));
+    const allTabs = everyTab
+        .map(t => ({
+            id: t.id,
+            windowId: t.windowId,
+            title: t.title || meta.name,
+            url: t.url,
+            isCurrentWindow: currentWinId === null ? true : t.windowId === currentWinId,
+            windowNumber: windowNumbers.get(t.windowId) || 1
+        }))
+        .sort((a, b) => (a.isCurrentWindow === b.isCurrentWindow ? 0 : a.isCurrentWindow ? -1 : 1) || (a.windowNumber - b.windowNumber) || (a.id - b.id));
+    const liveIds = new Set(allTabs.map(t => t.id));
+    const rateLimitedTabs = Object.values(monitor.rateLimitedTabs || {})
+        .filter(entry => entry && liveIds.has(entry.tabId))
+        .sort((a, b) => (a.detectedAt || 0) - (b.detectedAt || 0));
+    const pingTabId = Number.isInteger(monitor.pingTabId) && liveIds.has(monitor.pingTabId) ? monitor.pingTabId : null;
+
+    const platformSummaries = Object.fromEntries(PLATFORM_IDS.map(id => {
+        const m = state.platformMonitors[id];
+        const active = (m.cycle && ['running', 'retrying', 'verifying'].includes(m.cycle.status)) || !!m.queueDraining;
+        return [id, {
+            running: !!m.running,
+            active,
+            nextResetAt: m.nextResetAt || null,
+            queueCount: (state.platformQueues[id] || []).length
+        }];
+    }));
+
+    return {
+        platform: p,
+        platformMeta: meta,
+        platformSummaries,
+        monitor: {
+            running: !!monitor.running,
+            nextResetAt: monitor.nextResetAt || null,
+            scheduleReason: monitor.scheduleReason || null,
+            cycle: monitor.cycle || null,
+            queueDraining: !!monitor.queueDraining,
+            pingTabId,
+            rateLimitedTabs
+        },
+        settings: normalizeSettings(monitor.settings || state.platformSettings[p]),
+        tabs: allTabs,
+        allTabs,
+        messageQueue: state.platformQueues[p],
+        ...(includeLogs ? { logs: await readPlatformLogs(p, 20) } : {})
+    };
+}
+
+async function hasHostPermission(url) {
+    if (!chrome.permissions?.contains) return true;
+    try {
+        const origin = `${new URL(url).origin}/*`;
+        return await chrome.permissions.contains({ origins: [origin] });
+    } catch {
+        return false;
+    }
+}
+
+async function waitTabReady(tabId, platformId, maxMs = 10_000) {
+    const p = normalizePlatform(platformId);
+    const until = Date.now() + maxMs;
+    while (Date.now() < until) {
+        try {
+            const tab = await chrome.tabs.get(tabId);
+            if (tab.status === 'complete' && isPlatformUrl(tab.url, p)) return tab;
+        } catch { return null; }
+        await new Promise(resolve => setTimeout(resolve, 600));
+    }
+    try { return await chrome.tabs.get(tabId); } catch { return null; }
+}
+
+async function performTab(tab, message, mode, platformId) {
+    const p = normalizePlatform(platformId);
+    const meta = getPlatform(p);
+    const canWake = ['proceed', 'queued', 'ping'].includes(mode);
+    let targetTab = tab;
+    if (canWake && targetTab.discarded && typeof chrome.tabs.reload === 'function') {
+        try {
+            await chrome.tabs.reload(targetTab.id);
+            const woke = await waitTabReady(targetTab.id, p, 10_000);
+            if (woke) targetTab = woke;
+        } catch { /* proceed to executeScript */ }
+    }
+    const exec = async () => {
+        const injected = await chrome.scripting.executeScript({
+            target: { tabId: targetTab.id },
+            func: actOnPlatformTab,
+            args: tabInjectionArgs(message, mode, p)
+        });
+        return { tabId: targetTab.id, title: targetTab.title || meta.name, url: targetTab.url, ...(injected?.[0]?.result || { code: 'ERROR', detail: 'No response from tab' }) };
+    };
+    try {
+        return await exec();
+    } catch (error) {
+        const msg = error?.message || 'Script injection failed';
+        const isAccessError = /cannot access contents|extension manifest must request permission|host permission/i.test(msg);
+        if (isAccessError) {
+            const granted = await hasHostPermission(targetTab.url);
+            if (!granted) {
+                return {
+                    tabId: targetTab.id, title: targetTab.title || meta.name, url: targetTab.url,
+                    code: 'PERMISSION_REQUIRED',
+                    detail: `Site access to ${meta.domainsLabel} is not granted. Click "Grant Access" in the popup (or enable Site Access in Extensions settings).`
+                };
+            }
+            if (canWake && typeof chrome.tabs.reload === 'function') {
+                try {
+                    await chrome.tabs.reload(targetTab.id);
+                    const reloaded = await waitTabReady(targetTab.id, p, 10_000);
+                    if (reloaded) targetTab = reloaded;
+                    return await exec();
+                } catch (retryError) {
+                    const retryMsg = retryError?.message || msg;
+                    return {
+                        tabId: targetTab.id, title: targetTab.title || meta.name, url: targetTab.url,
+                        code: 'PERMISSION_REQUIRED',
+                        detail: `Browser blocked script access (${retryMsg}). Check Site Access for ${meta.domainsLabel} in Extensions settings and reload the tab.`
+                    };
+                }
+            }
+        }
+        return { tabId: targetTab.id, title: targetTab.title || meta.name, url: targetTab.url, code: 'ERROR', detail: msg };
+    }
+}
+
+async function scanRateLimits(platformId, { logSummary = true, updateScanAt = false } = {}) {
+    const p = normalizePlatform(platformId);
+    const meta = getPlatform(p);
+    const tabs = await platformTabs(p);
+    const scans = await runWithConcurrency(tabs, SCAN_PARALLELISM, async tab => {
+        const res = await withTimeout(
+            performTab(tab, '', 'rate_limit_check', p),
+            TAB_TIMEOUT_MS,
+            () => ({ tabId: tab.id, title: tab.title || meta.name, url: tab.url, code: 'TIMEOUT', detail: 'Scan timed out' })
+        );
+        return { tab, res };
+    });
+    const now = Date.now();
+    const liveIds = new Set(tabs.map(t => t.id));
+    let bestResetAt = null;
+    let pausedTabs = [];
+    let syncedTo = null;
+
+    await savePlatformMonitor(p, (current, state) => {
+        const nextRl = {};
+        for (const [id, entry] of Object.entries(current.rateLimitedTabs || {})) {
+            if (entry && liveIds.has(entry.tabId)) nextRl[id] = entry;
+        }
+        for (const { tab, res } of scans) {
+            const key = String(tab.id);
+            if (res.code === 'RATE_LIMITED') {
+                const parsed = parseRateLimitResetAt(res.bannerText || res.detail || '', now);
+                if (parsed && (!bestResetAt || parsed < bestResetAt)) bestResetAt = parsed;
+                nextRl[key] = {
+                    tabId: tab.id,
+                    title: tab.title || meta.name,
+                    url: tab.url,
+                    detectedAt: nextRl[key]?.detectedAt || now,
+                    bannerText: String(res.bannerText || res.detail || '').slice(0, 240),
+                    userMessageCount: Number.isFinite(res.userMessageCount) ? res.userMessageCount : null,
+                    resetAtHint: parsed
+                };
+            } else if (nextRl[key]) {
+                const prev = nextRl[key];
+                const userContinued = Number.isFinite(res.userMessageCount) && Number.isFinite(prev.userMessageCount) && res.userMessageCount > prev.userMessageCount;
+                if (res.code === 'BUSY' || userContinued) delete nextRl[key];
+            }
+        }
+        pausedTabs = Object.values(nextRl).sort((a, b) => (a.detectedAt || 0) - (b.detectedAt || 0));
+        const nextMonitor = { ...current, rateLimitedTabs: nextRl };
+        if (updateScanAt) nextMonitor.lastScanAt = now;
+        const settings = normalizeSettings(current.settings || state.platformSettings[p]);
+        const manualOverrideActive = current.scheduleReason === 'manual_sync' && Number.isFinite(current.nextResetAt) && current.nextResetAt > now;
+        if (bestResetAt && current.running && settings.autoSyncFromBanner && !manualOverrideActive) {
+            const candidate = bestResetAt + 30_000;
+            if (Math.abs((current.nextResetAt || 0) - candidate) > MINUTE_MS) {
+                nextMonitor.nextResetAt = candidate;
+                nextMonitor.scheduleReason = 'banner_sync';
+                syncedTo = candidate;
+            }
+        }
+        return nextMonitor;
+    });
+
+    if (syncedTo) {
+        await logEvent(p, { code: 'SYNCED', title: '5h Timer', detail: `Auto-synced reset time from banner to ${new Date(syncedTo).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` });
+    }
+    if (logSummary) {
+        await logEvent(p, { code: 'SCANNED', title: 'Tab Scan', detail: `Scanned ${tabs.length} ${meta.name} tab(s); found ${pausedTabs.length} paused on a rate-limit banner.` });
+    }
+    return { scanned: tabs.length, pausedTabs, syncedTo };
+}
+
+async function createNewChatTab(platformId, preferredWindowId) {
+    const meta = getPlatform(platformId);
+    const createOpts = { url: meta.newChatUrl, active: false };
+    if (Number.isInteger(preferredWindowId)) {
+        try {
+            const win = await chrome.windows.get(preferredWindowId);
+            if (win && win.type === 'normal') createOpts.windowId = preferredWindowId;
+        } catch { /* window closed; let browser pick active window */ }
+    }
+    return chrome.tabs.create(createOpts);
+}
+
+function isConversationUrl(url, platformId) {
+    try {
+        const pathname = new URL(url).pathname;
+        if (platformId === 'claude') return /(?:^|\/)(?:chat|code)\/[^/]+/.test(pathname);
+        if (platformId === 'gemini') return /(?:^|\/)app\/[^/]+/.test(pathname);
+        return /(?:^|\/)c\/[^/]+/.test(pathname);
+    } catch {
+        return false;
+    }
+}
+
+async function drainMessageQueue(platformId, { isResetTrigger = false, manual = false } = {}) {
+    const p = normalizePlatform(platformId);
+    const state = await readAllState();
+    const queue = state.platformQueues[p] || [];
+    if (!queue.length) {
+        await savePlatformMonitor(p, current => current.queueDraining ? { ...current, queueDraining: false } : null);
+        return { hasQueue: false, sentCount: 0, remainingCount: 0, handledTabIds: [], waitingBusy: false, needsResetRetry: false, hitNewRateLimit: false, verifying: false };
+    }
+
+    const monitor = state.platformMonitors[p];
+    const settings = normalizeSettings(monitor.settings || state.platformSettings[p]);
+    const lastSentMap = { ...(monitor.queueTabLastSentAt || {}) };
+
+    // Pick at most ONE head item per target tab (and one for 'new_chat') so messages
+    // to the SAME tab are always sent strictly one-by-one, while different tabs/windows proceed independently.
+    const heads = [];
+    const seenTargets = new Set();
+    for (const item of queue) {
+        const key = item.targetTabId !== null ? `tab:${item.targetTabId}` : 'new_chat';
+        if (seenTargets.has(key)) continue;
+        seenTargets.add(key);
+        heads.push(item);
+    }
+
+    let sentCount = 0;
+    const handledTabIds = new Set();
+    let waitingBusy = false;
+    let needsResetRetry = false;
+    let hitNewRateLimit = false;
+    let verifying = false;
+    const clearedRlTabs = [];
+    const newRlEntries = [];
+    let bestBannerResetAt = null;
+    const removedIds = new Set();
+    const updatedItems = new Map();
+
+    const preview = text => (text.length > 55 ? `${text.slice(0, 55)}…` : text);
+
+    for (const item of heads) {
+        if (item.status === 'verifying') {
+            const targetId = item.createdTabId || item.targetTabId;
+            const tab = Number.isInteger(targetId) ? await chrome.tabs.get(targetId).catch(() => null) : null;
+            if (!tab || !isPlatformUrl(tab.url, p)) {
+                removedIds.add(item.id);
+                await logEvent(p, { tabId: targetId, title: item.targetTitle, code: 'QUEUED_SKIPPED', detail: `Target tab closed while verifying queued message: "${preview(item.text)}"` });
+                continue;
+            }
+            handledTabIds.add(tab.id);
+            const check = await performTab(tab, item.text, 'verify', p);
+            if (check.code === 'DELIVERY_CONFIRMED') {
+                removedIds.add(item.id);
+                sentCount++;
+                lastSentMap[String(tab.id)] = Date.now();
+                clearedRlTabs.push(tab.id);
+                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_SENT', detail: `Verified queued message: "${preview(item.text)}"` });
+            } else {
+                const verifyTries = (item.verifyTries || 0) + 1;
+                if (verifyTries >= MAX_VERIFY_RETRIES) {
+                    removedIds.add(item.id);
+                    await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_BLOCKED', detail: `Could not verify queued message after ${verifyTries} checks: "${preview(item.text)}"` });
+                } else {
+                    updatedItems.set(item.id, { ...item, verifyTries });
+                    verifying = true;
+                }
+            }
+            continue;
+        }
+
+        let tab = null;
+        if (item.targetTabId !== null) {
+            tab = await chrome.tabs.get(item.targetTabId).catch(() => null);
+            if (!tab || !isPlatformUrl(tab.url, p)) {
+                removedIds.add(item.id);
+                await logEvent(p, { tabId: item.targetTabId, title: item.targetTitle, code: 'QUEUED_SKIPPED', detail: `Target tab was closed; skipped queued message: "${preview(item.text)}"` });
+                continue;
+            }
+        } else {
+            if (Number.isInteger(item.createdTabId)) {
+                const existingTab = await chrome.tabs.get(item.createdTabId).catch(() => null);
+                if (existingTab && isPlatformUrl(existingTab.url, p)) tab = existingTab;
+            }
+            if (!tab) {
+                if (typeof chrome.tabs.create !== 'function') {
+                    removedIds.add(item.id);
+                    await logEvent(p, { title: 'New chat', code: 'QUEUED_BLOCKED', detail: 'Unable to open a new chat tab for queued message.' });
+                    continue;
+                }
+                const created = await createNewChatTab(p, item.targetWindowId);
+                updatedItems.set(item.id, { ...item, createdTabId: created.id });
+                tab = await waitTabReady(created.id, p, 10_000);
+                if (!tab || !isPlatformUrl(tab.url, p)) {
+                    const tries = (item.tries || 0) + 1;
+                    if (tries < MAX_RETRIES) {
+                        updatedItems.set(item.id, { ...item, createdTabId: created.id, tries });
+                        needsResetRetry = true;
+                    } else {
+                        removedIds.add(item.id);
+                        await logEvent(p, { tabId: created.id, title: 'New chat', code: 'QUEUED_BLOCKED', detail: 'New chat tab failed to load for queued message.' });
+                    }
+                    continue;
+                }
+            }
+        }
+
+        handledTabIds.add(tab.id);
+        const now = Date.now();
+        if (!isResetTrigger && now - (Number(lastSentMap[String(tab.id)]) || 0) < QUEUE_TAB_COOLDOWN_MS) {
+            waitingBusy = true;
+            continue;
+        }
+
+        const mode = item.targetTabId === null ? 'ping' : (isResetTrigger ? 'proceed' : 'queued');
+        const res = await performTab(tab, item.text, mode, p);
+
+        if (res.code === 'SENT') {
+            removedIds.add(item.id);
+            sentCount++;
+            lastSentMap[String(tab.id)] = Date.now();
+            clearedRlTabs.push(tab.id);
+            await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_SENT', detail: `Sent queued message: "${preview(item.text)}"` });
+        } else if (res.code === 'BUSY') {
+            waitingBusy = true;
+        } else if (res.sendClicked || res.code === 'SEND_NOT_ACCEPTED') {
+            updatedItems.set(item.id, { ...item, status: 'verifying', verifyTries: 0 });
+            verifying = true;
+            await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'WAITING', detail: 'Clicked Send for queued message; verifying delivery in 30s.' });
+        } else if (res.code === 'RATE_LIMITED' || res.code === 'DISABLED') {
+            if (!isResetTrigger) {
+                hitNewRateLimit = true;
+                const parsedReset = parseRateLimitResetAt(res.bannerText || res.detail || '', Date.now());
+                if (parsedReset && (!bestBannerResetAt || parsedReset < bestBannerResetAt)) bestBannerResetAt = parsedReset;
+                newRlEntries.push({
+                    tabId: tab.id,
+                    title: tab.title || item.targetTitle,
+                    url: tab.url,
+                    detectedAt: Date.now(),
+                    bannerText: String(res.bannerText || res.detail || '').slice(0, 240),
+                    userMessageCount: Number.isFinite(res.userMessageCount) ? res.userMessageCount : null,
+                    resetAtHint: parsedReset
+                });
+                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_PAUSED', detail: 'Hit rate limit mid-queue; remaining message(s) saved for next 5h reset.' });
+            } else {
+                const tries = (item.tries || 0) + 1;
+                if (tries < MAX_RETRIES) {
+                    let reloadedOnce = !!item.reloadedOnce;
+                    if (tries === 2 && !reloadedOnce && isConversationUrl(tab.url, p) && typeof chrome.tabs.reload === 'function') {
+                        try {
+                            await chrome.tabs.reload(tab.id);
+                            reloadedOnce = true;
+                            await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'RELOADED', detail: 'Reloaded tab once to clear stale rate-limit lock for queued message.' });
+                        } catch { /* continue retry */ }
+                    }
+                    updatedItems.set(item.id, { ...item, tries, reloadedOnce });
+                    needsResetRetry = true;
+                    await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'WAITING', detail: `Tab still locked (${res.code}); retrying queued message in 30s.` });
+                } else {
+                    removedIds.add(item.id);
+                    await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_BLOCKED', detail: `Queued message failed after ${tries} tries (${res.code}): "${preview(item.text)}"` });
+                }
+            }
+        } else {
+            const tries = (item.tries || 0) + 1;
+            if (tries < MAX_RETRIES) {
+                updatedItems.set(item.id, { ...item, tries });
+                needsResetRetry = true;
+                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'WAITING', detail: `Queued message not ready (${res.code}); retrying in 30s.` });
+            } else {
+                removedIds.add(item.id);
+                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_BLOCKED', detail: `Queued message failed (${res.code}): "${preview(item.text)}"` });
+            }
+        }
+    }
+
+    const remainingQueue = await savePlatformQueue(p, current =>
+        current
+            .filter(item => !removedIds.has(item.id))
+            .map(item => updatedItems.has(item.id) ? updatedItems.get(item.id) : item)
+    );
+
+    const shouldKeepDraining = remainingQueue.length > 0 && !hitNewRateLimit && (sentCount > 0 || waitingBusy || verifying || (!isResetTrigger && needsResetRetry));
+    let syncedTo = null;
+    await savePlatformMonitor(p, current => {
+        const rl = { ...(current.rateLimitedTabs || {}) };
+        for (const tid of clearedRlTabs) delete rl[String(tid)];
+        for (const entry of newRlEntries) rl[String(entry.tabId)] = entry;
+        const next = {
+            ...current,
+            rateLimitedTabs: rl,
+            queueTabLastSentAt: lastSentMap,
+            queueDraining: hitNewRateLimit ? false : (remainingQueue.length === 0 ? false : (shouldKeepDraining ? true : !!current.queueDraining))
+        };
+        const manualOverrideActive = current.scheduleReason === 'manual_sync' && Number.isFinite(current.nextResetAt) && current.nextResetAt > Date.now();
+        if (bestBannerResetAt && current.running && settings.autoSyncFromBanner && !manualOverrideActive) {
+            const candidate = bestBannerResetAt + 30_000;
+            if (Math.abs((current.nextResetAt || 0) - candidate) > MINUTE_MS) {
+                next.nextResetAt = candidate;
+                next.scheduleReason = 'banner_sync';
+                syncedTo = candidate;
+            }
+        }
+        return next;
+    });
+    if (syncedTo) {
+        await logEvent(p, { code: 'SYNCED', title: '5h Timer', detail: `Auto-synced reset time from banner to ${new Date(syncedTo).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` });
+    }
+    if (shouldKeepDraining && manual && !monitor.running) await ensurePlatformAlarm(p);
+    if (!shouldKeepDraining && !monitor.running && !isResetTrigger) await cleanupPlatformAlarmIfIdle(p);
+
+    return {
+        hasQueue: true,
+        sentCount,
+        remainingCount: remainingQueue.length,
+        handledTabIds: [...handledTabIds],
+        waitingBusy,
+        needsResetRetry,
+        hitNewRateLimit,
+        verifying
+    };
+}
+
+async function runResetCheck(platformId, { manual = false, continuingCycle = false } = {}) {
+    const p = normalizePlatform(platformId);
+    const meta = getPlatform(p);
+    const state = await readAllState();
+    const monitor = state.platformMonitors[p];
+    const settings = normalizeSettings(monitor.settings || state.platformSettings[p]);
+    const now = Date.now();
+    const existing = continuingCycle ? monitor.cycle : null;
+    const cycleId = existing?.id || `w5h-${p}-${now}`;
+    const { proceedMessage, pingMessage } = settings;
+
+    const completeCycle = async (action, detail, clearedTabIds = [], extra = {}) => {
+        const doneAt = Date.now();
+        await savePlatformMonitor(p, current => {
+            const rl = { ...(current.rateLimitedTabs || {}) };
+            for (const tid of clearedTabIds) delete rl[String(tid)];
+            const next = {
+                ...current,
+                rateLimitedTabs: rl,
+                cycle: { id: cycleId, status: 'completed', manual, action, startedAt: existing?.startedAt || now, finishedAt: doneAt, detail, ...extra }
+            };
+            if (current.running) {
+                next.nextResetAt = doneAt + normalizeSettings(current.settings).windowMinutes * MINUTE_MS;
+                next.scheduleReason = action === 'queued' ? 'queued_sent' : action === 'proceed' ? 'proceed_sent' : action === 'ping' ? 'ping_sent' : 'completed';
+            }
+            return next;
+        });
+        await cleanupPlatformAlarmIfIdle(p);
+    };
+
+    const scheduleRetry = async (status, action, targetTabId, tries, detail, extra = {}) => {
+        const retryAt = Date.now() + RETRY_MS;
+        await savePlatformMonitor(p, current => ({
+            ...current,
+            cycle: { id: cycleId, status, manual, action, targetTabId, tries, retryAt, startedAt: existing?.startedAt || now, detail, ...extra }
+        }));
+        if (manual) await ensurePlatformAlarm(p);
+        return retryAt;
+    };
+
+    // Never double-click Send if a previous click was unconfirmed — verify delivery instead.
+    if (existing?.status === 'verifying' && Number.isInteger(existing.targetTabId)) {
+        const tab = await chrome.tabs.get(existing.targetTabId).catch(() => null);
+        if (!tab || !isPlatformUrl(tab.url, p)) {
+            await logEvent(p, { tabId: existing.targetTabId, title: '5h Reset', code: 'BLOCKED', detail: 'Target tab closed before delivery could be verified.' });
+            await completeCycle('blocked', 'Tab closed during verification');
+            return { action: existing.action, status: 'blocked' };
+        }
+        const expected = existing.expectedMessage || (existing.action === 'proceed' ? proceedMessage : pingMessage);
+        const check = await performTab(tab, expected, 'verify', p);
+        if (check.code === 'DELIVERY_CONFIRMED') {
+            const code = existing.action === 'proceed' ? 'PROCEED_SENT' : 'PING_SENT';
+            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code, detail: `Verified "${expected}" in chat.` });
+            await completeCycle(existing.action, `Verified "${expected}"`, existing.action === 'proceed' ? [tab.id] : []);
+            return { action: existing.action, sentCount: 1, tabIds: [tab.id] };
+        }
+        const tries = (existing.tries || 0) + 1;
+        if (tries >= MAX_VERIFY_RETRIES) {
+            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code: 'BLOCKED', detail: `Could not verify "${expected}" after ${tries} checks; skipped re-clicking to avoid duplicates.` });
+            await completeCycle('blocked', 'Delivery unconfirmed');
+            return { action: existing.action, status: 'blocked' };
+        }
+        await scheduleRetry('verifying', existing.action, tab.id, tries, `Verifying "${expected}"...`, { expectedMessage: expected });
+        return { action: existing.action, status: 'verifying', tabId: tab.id };
+    }
+
+    await savePlatformMonitor(p, current => ({
+        ...current,
+        cycle: { id: cycleId, status: 'running', manual, action: 'scanning', startedAt: existing?.startedAt || now, tries: existing?.tries || 0, detail: `Checking queued messages and open ${meta.name} tabs...` }
+    }));
+
+    // Step 1: Dispatch any queued future messages first (one-by-one per tab, across any window).
+    const queueRes = await drainMessageQueue(p, { isResetTrigger: true, manual });
+    const handledSet = new Set(queueRes.handledTabIds);
+
+    // Step 2: Scan ALL open tabs for this platform across all browser windows for paused chats.
+    const tabs = await platformTabs(p);
+    const tabsToScan = tabs.filter(tab => !handledSet.has(tab.id));
+    const scans = await runWithConcurrency(tabsToScan, SCAN_PARALLELISM, async tab => {
+        const res = await withTimeout(
+            performTab(tab, '', 'rate_limit_check', p),
+            TAB_TIMEOUT_MS,
+            () => ({ tabId: tab.id, title: tab.title || meta.name, url: tab.url, code: 'TIMEOUT', detail: 'Scan timed out' })
+        );
+        return { tab, res };
+    });
+
+    const latestState = await readAllState();
+    const latestMon = latestState.platformMonitors[p];
+    const recordedMap = latestMon.rateLimitedTabs || {};
+    const pingTabId = Number.isInteger(latestMon.pingTabId) ? latestMon.pingTabId : null;
+
+    const pausedCandidates = [];
+    for (const { tab, res } of scans) {
+        const rec = recordedMap[String(tab.id)];
+        if (res.code === 'RATE_LIMITED') {
+            pausedCandidates.push({ tab, liveBanner: true, detectedAt: rec?.detectedAt || now });
+        } else if (rec && res.code !== 'BUSY') {
+            const userContinued = Number.isFinite(res.userMessageCount) && Number.isFinite(rec.userMessageCount) && res.userMessageCount > rec.userMessageCount;
+            if (!userContinued) pausedCandidates.push({ tab, liveBanner: false, detectedAt: rec.detectedAt || now });
+        }
+    }
+    pausedCandidates.sort((a, b) =>
+        (a.liveBanner === b.liveBanner ? 0 : a.liveBanner ? -1 : 1) ||
+        ((a.tab.id === pingTabId ? 1 : 0) - (b.tab.id === pingTabId ? 1 : 0)) ||
+        (a.detectedAt - b.detectedAt)
+    );
+
+    const proceedSentIds = [];
+    let unconfirmedProceed = null;
+    let firstProceedRetry = null;
+
+    for (const { tab } of pausedCandidates) {
+        const res = await performTab(tab, proceedMessage, 'proceed', p);
+        if (res.code === 'SENT') {
+            proceedSentIds.push(tab.id);
+            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code: 'PROCEED_SENT', detail: `Sent "${proceedMessage}" to resume paused chat.` });
+        } else if (res.sendClicked || res.code === 'SEND_NOT_ACCEPTED') {
+            if (!unconfirmedProceed) unconfirmedProceed = { tab, res };
+        } else if (!firstProceedRetry) {
+            firstProceedRetry = { tab, res };
+        }
+    }
+
+    const totalSent = queueRes.sentCount + proceedSentIds.length;
+    if (totalSent > 0) {
+        const action = queueRes.sentCount > 0 ? 'queued' : 'proceed';
+        const summary = queueRes.sentCount > 0 && proceedSentIds.length > 0
+            ? `Sent ${queueRes.sentCount} queued + ${proceedSentIds.length} proceed`
+            : queueRes.sentCount > 0
+                ? `Sent ${queueRes.sentCount} queued message(s)${queueRes.remainingCount ? ` (${queueRes.remainingCount} more waiting)` : ''}`
+                : `Sent "${proceedMessage}" to ${proceedSentIds.length} paused tab(s)`;
+        await completeCycle(action, summary, proceedSentIds);
+        return { action, sentCount: totalSent, queueSent: queueRes.sentCount, proceedSent: proceedSentIds.length, remainingQueue: queueRes.remainingCount, tabIds: [...queueRes.handledTabIds, ...proceedSentIds] };
+    }
+
+    if (queueRes.hasQueue && (queueRes.needsResetRetry || queueRes.verifying || queueRes.waitingBusy)) {
+        const tries = (existing?.tries || 0) + 1;
+        await scheduleRetry('retrying', 'queued', null, tries, queueRes.verifying ? 'Verifying queued message...' : queueRes.waitingBusy ? 'Waiting for tab to finish generating...' : 'Retrying queued message in 30s...');
+        return { action: 'queued', status: 'retrying', remainingQueue: queueRes.remainingCount };
+    }
+
+    if (unconfirmedProceed) {
+        const tries = (existing?.tries || 0) + 1;
+        await scheduleRetry('verifying', 'proceed', unconfirmedProceed.tab.id, tries, `Verifying "${proceedMessage}"...`, { expectedMessage: proceedMessage });
+        await logEvent(p, { tabId: unconfirmedProceed.tab.id, title: unconfirmedProceed.tab.title || meta.name, code: 'WAITING', detail: `Clicked Send for "${proceedMessage}"; verifying delivery in 30s.` });
+        return { action: 'proceed', status: 'verifying', tabId: unconfirmedProceed.tab.id };
+    }
+    if (firstProceedRetry) {
+        const { tab, res } = firstProceedRetry;
+        const retryable = ['RATE_LIMITED', 'DISABLED', 'NO_COMPOSER', 'SEND_NOT_FOUND', 'WRITE_FAILED', 'WRITE_MISMATCH', 'MODAL', 'BUSY', 'ERROR'];
+        const tries = (existing?.tries || 0) + 1;
+        if (retryable.includes(res.code) && tries < MAX_RETRIES) {
+            let reloadedOnce = !!existing?.reloadedOnce;
+            if (['RATE_LIMITED', 'DISABLED'].includes(res.code) && tries === 2 && !reloadedOnce && isConversationUrl(tab.url, p) && typeof chrome.tabs.reload === 'function') {
+                try {
+                    await chrome.tabs.reload(tab.id);
+                    reloadedOnce = true;
+                    await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code: 'RELOADED', detail: 'Reloaded paused tab once to clear stale rate-limit lock.' });
+                } catch { /* continue retry */ }
+            }
+            await scheduleRetry('retrying', 'proceed', tab.id, tries, `${res.code}: retrying "${proceedMessage}" in 30s`, { reloadedOnce });
+            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code: 'WAITING', detail: `Paused tab still locked (${res.code}); retrying "${proceedMessage}" in 30s.` });
+            return { action: 'proceed', status: 'retrying', tabId: tab.id, code: res.code };
+        }
+        await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code: 'BLOCKED', detail: `Failed to send "${proceedMessage}" after ${tries} tries (${res.code}): ${res.detail}` });
+        await completeCycle('blocked', `Failed: ${res.code}`);
+        return { action: 'proceed', status: 'blocked', code: res.code };
+    }
+
+    // Step 3: No queued messages and no paused chats waiting -> send "hi" in an existing open tab (never open a new tab).
+    let pingTab = null;
+    if (continuingCycle && existing?.action === 'ping' && Number.isInteger(existing.targetTabId)) {
+        const candidate = await chrome.tabs.get(existing.targetTabId).catch(() => null);
+        if (candidate && isPlatformUrl(candidate.url, p)) pingTab = candidate;
+    }
+    if (!pingTab && Number.isInteger(pingTabId)) {
+        const candidate = await chrome.tabs.get(pingTabId).catch(() => null);
+        if (candidate && isPlatformUrl(candidate.url, p)) pingTab = candidate;
+    }
+    if (!pingTab) {
+        const healthyScan =
+            scans.find(({ tab, res }) => !tab.discarded && res.code === 'NOT_RATE_LIMITED') ||
+            scans.find(({ res }) => res.code === 'NOT_RATE_LIMITED') ||
+            scans.find(({ tab, res }) => !tab.discarded && !['BUSY', 'ERROR', 'PERMISSION_REQUIRED', 'TIMEOUT'].includes(res.code));
+        if (healthyScan) pingTab = healthyScan.tab;
+        else if (tabs.length) pingTab = tabs.find(t => !t.discarded) || tabs[0];
+    }
+    if (!pingTab) {
+        await logEvent(p, { code: 'BLOCKED', title: '5h Reset', detail: `No open ${meta.name} tab found to send "${pingMessage}". Keep an existing ${meta.name} tab open.` });
+        await completeCycle('blocked', `No open ${meta.name} tab for ping`);
+        return { action: 'ping', status: 'blocked', code: 'NO_OPEN_TAB' };
+    }
+
+    const pingRes = await performTab(pingTab, pingMessage, 'ping', p);
+    if (pingRes.code === 'SENT') {
+        await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, code: 'PING_SENT', detail: `No paused chats — sent "${pingMessage}" to start the next 5-hour window.` });
+        await completeCycle('ping', `Sent "${pingMessage}"`, [], { targetTabId: pingTab.id });
+        return { action: 'ping', sentCount: 1, tabIds: [pingTab.id] };
+    }
+    if (pingRes.sendClicked || pingRes.code === 'SEND_NOT_ACCEPTED') {
+        const tries = (existing?.tries || 0) + 1;
+        await scheduleRetry('verifying', 'ping', pingTab.id, tries, `Verifying "${pingMessage}"...`, { expectedMessage: pingMessage });
+        await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, code: 'WAITING', detail: `Clicked Send for "${pingMessage}"; verifying delivery in 30s.` });
+        return { action: 'ping', status: 'verifying', tabId: pingTab.id };
+    }
+    const retryable = ['NO_COMPOSER', 'DISABLED', 'SEND_NOT_FOUND', 'WRITE_FAILED', 'WRITE_MISMATCH', 'MODAL', 'BUSY', 'ERROR', 'RATE_LIMITED'];
+    const tries = (existing?.tries || 0) + 1;
+    if (retryable.includes(pingRes.code) && tries < MAX_RETRIES) {
+        await scheduleRetry('retrying', 'ping', pingTab.id, tries, `${pingRes.code}: retrying "${pingMessage}" in 30s`);
+        await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, code: 'WAITING', detail: `Ping tab not ready (${pingRes.code}); retrying in 30s.` });
+        return { action: 'ping', status: 'retrying', tabId: pingTab.id, code: pingRes.code };
+    }
+    await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, code: 'BLOCKED', detail: `Failed to send "${pingMessage}" (${pingRes.code}): ${pingRes.detail}` });
+    await completeCycle('blocked', `Failed: ${pingRes.code}`);
+    return { action: 'ping', status: 'blocked', code: pingRes.code };
+}
+
+async function runNow(platformId) {
+    const p = normalizePlatform(platformId);
+    if (busyPlatforms.has(p)) throw new Error(`A check is already running for ${getPlatform(p).name}.`);
+    busyPlatforms.add(p);
+    try {
+        return await runResetCheck(p, { manual: true, continuingCycle: false });
+    } finally { busyPlatforms.delete(p); }
+}
+
+async function tick(platformId) {
+    const p = normalizePlatform(platformId);
+    if (busyPlatforms.has(p)) return;
+    busyPlatforms.add(p);
+    try {
+        const state = await readAllState();
+        const monitor = state.platformMonitors[p];
+        const manualPending = monitor?.cycle?.manual && ['retrying', 'verifying'].includes(monitor.cycle.status);
+        const draining = !!monitor?.queueDraining;
+        if (!(monitor?.running || manualPending || draining)) return;
+
+        if (!monitor.running && manualPending) {
+            if (Date.now() >= (monitor.cycle.retryAt || 0)) {
+                await runResetCheck(p, { manual: true, continuingCycle: true });
+            }
+            return;
+        }
+
+        if (isWindowResetDue(monitor, Date.now())) {
+            const continuing = ['retrying', 'verifying'].includes(monitor.cycle?.status);
+            await runResetCheck(p, { manual: false, continuingCycle: continuing });
+            return;
+        }
+
+        if (draining) {
+            await drainMessageQueue(p, { isResetTrigger: false, manual: !monitor.running });
+            return;
+        }
+
+        if (monitor.running && Date.now() - (monitor.lastScanAt || 0) >= PASSIVE_SCAN_MS) {
+            await scanRateLimits(p, { logSummary: false, updateScanAt: true });
+        }
+    } catch (error) {
+        console.warn(`[AI 5h Window:${p}] Tick:`, error);
+        await logEvent(p, { code: 'ERROR', title: 'Scheduler', detail: error?.message || 'Unexpected scheduler error' }).catch(console.warn);
+    } finally {
+        busyPlatforms.delete(p);
+    }
+}
+
+// Self-contained content-script function injected into ChatGPT, Claude (including Claude Code web), or Gemini tabs.
+function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgpt') {
+    return (async () => {
+        const reply = (code, detail = '', extra = {}) => ({ code, detail, ...extra });
+        const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+        const visible = el => !!el && !!el.getClientRects?.().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        const norm = text => String(text || '').replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').replace(/\u200b/g, '').trim();
+        const label = el => norm(`${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('title') || ''} ${el.innerText || el.textContent || ''}`).replace(/\s+/g, ' ');
+
+        const ADAPTERS = {
+            chatgpt: {
+                inputSelectors: [
+                    '#prompt-textarea[contenteditable="true"]', '#prompt-textarea[role="textbox"]',
+                    '[data-testid="prompt-textarea"][contenteditable="true"]',
+                    'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"]',
+                    'form[data-chatgpt-composer] .ProseMirror[contenteditable="true"]',
+                    'form [data-composer-input] [contenteditable="true"]',
+                    '[data-composer-markdown][contenteditable="true"]',
+                    'form [role="textbox"][contenteditable="true"]',
+                    'form [contenteditable="true"][data-placeholder]',
+                    'form textarea', 'textarea[data-testid="prompt-textarea"]',
+                    'main [role="textbox"][contenteditable="true"]',
+                    'main textarea[placeholder]', '#prompt-textarea', '[data-testid="prompt-textarea"]',
+                    'form [contenteditable="true"][role="textbox"]', 'form [contenteditable="true"].ProseMirror'
+                ],
+                sendSelectors: [
+                    'button[data-testid="send-button"]', 'button[data-testid="composer-submit-button"]',
+                    'button[data-test-id="send-button"]', '#composer-submit-button',
+                    'button[aria-label="Send prompt"]', 'button[aria-label="Send message"]',
+                    'button[aria-label="Send"]', 'button[aria-label="שלח"]',
+                    'button[aria-label="שליחת הודעה"]', 'button[type="submit"]'
+                ],
+                stopSelectors: [
+                    'button[data-testid="stop-button"]', 'button[data-test-id="stop-button"]',
+                    '[data-is-streaming="true"]', '.result-streaming'
+                ],
+                userMessageSelectors: '[data-message-author-role="user"]',
+                assistantMessageSelectors: '[data-message-author-role="assistant"]',
+                messageContainerSelector: '[data-message-author-role], [data-testid="conversation-turn"], [data-testid^="conversation-turn-"]'
+            },
+            claude: {
+                inputSelectors: [
+                    '[data-testid="chat-input"][contenteditable="true"]',
+                    '[data-testid="chat-input"] .ProseMirror[contenteditable="true"]',
+                    'div.ProseMirror[contenteditable="true"]',
+                    'fieldset [contenteditable="true"][role="textbox"]',
+                    'fieldset [contenteditable="true"]',
+                    'form [contenteditable="true"][role="textbox"]',
+                    '[contenteditable="true"][aria-label*="Claude" i]',
+                    '[contenteditable="true"][data-placeholder]',
+                    'fieldset textarea', 'form textarea', 'main textarea',
+                    '[role="textbox"][contenteditable="true"]'
+                ],
+                sendSelectors: [
+                    'button[aria-label="Send Message"]', 'button[aria-label="Send message"]',
+                    'button[data-testid="send-button"]', 'button[aria-label="Send"]',
+                    'button[aria-label^="Send " i]', 'button[type="submit"]'
+                ],
+                stopSelectors: [
+                    'button[aria-label="Stop Response"]', 'button[aria-label="Stop response"]',
+                    'button[aria-label="Stop generating"]', 'button[data-testid="stop-button"]',
+                    '[data-is-streaming="true"]'
+                ],
+                userMessageSelectors: '[data-testid="user-message"], [data-message-author-role="user"], .font-user-message',
+                assistantMessageSelectors: '[data-testid="assistant-message"], [data-message-author-role="assistant"], .font-claude-message, .font-claude-response',
+                messageContainerSelector: '[data-testid="user-message"], [data-testid="assistant-message"], [data-message-author-role], .font-user-message, .font-claude-message, .font-claude-response'
+            },
+            gemini: {
+                inputSelectors: [
+                    'rich-textarea .ql-editor[contenteditable="true"]',
+                    '.ql-editor[contenteditable="true"][role="textbox"]',
+                    '.ql-editor[contenteditable="true"]',
+                    '[aria-label*="Enter a prompt" i][contenteditable="true"]',
+                    '[aria-label*="Ask Gemini" i][contenteditable="true"]',
+                    'input-area-v2 [contenteditable="true"]',
+                    'main [role="textbox"][contenteditable="true"]',
+                    'form textarea', 'main textarea', '[role="textbox"][contenteditable="true"]'
+                ],
+                sendSelectors: [
+                    'button.send-button', 'button[aria-label="Send message"]',
+                    'button[aria-label="Send"]', 'button[aria-label*="Send" i]',
+                    '.send-button-container button', 'button[data-testid="send-button"]',
+                    'button[type="submit"]'
+                ],
+                stopSelectors: [
+                    'button.stop-button', 'button[aria-label="Stop response"]',
+                    'button[aria-label="Stop generating"]', 'button[aria-label*="Stop" i]',
+                    'mat-icon[fonticon="stop"]', '[data-is-streaming="true"]'
+                ],
+                userMessageSelectors: 'user-query, .user-query-container, [data-message-author-role="user"], .query-text',
+                assistantMessageSelectors: 'model-response, response-container, [data-message-author-role="assistant"], .model-response-text',
+                messageContainerSelector: 'user-query, model-response, response-container, [data-message-author-role]'
+            }
+        };
+
+        const adapter = ADAPTERS[platform] || ADAPTERS.chatgpt;
+        const noMessageContainer = el => !el.closest?.(adapter.messageContainerSelector);
+        const findVisible = selectors => {
+            for (const selector of selectors) {
+                const candidate = [...document.querySelectorAll(selector)].find(visible);
+                if (candidate) return candidate;
+            }
+            return null;
+        };
+
+        const findComposer = () => {
+            for (const selector of adapter.inputSelectors) {
+                const input = [...document.querySelectorAll(selector)].find(el => visible(el) && noMessageContainer(el) && !el.closest?.('[aria-hidden="true"]'));
+                if (input) return input;
+            }
+            return null;
+        };
+
+        const isGenerating = () => {
+            if (findVisible(adapter.stopSelectors)) return true;
+            return [...document.querySelectorAll('button')].some(btn => visible(btn) && /^(stop(?: generating| streaming| response| creating)?|stop response generation|עצור(?: יצירה| תשובה| תגובה)?|הפסק(?: יצירה| תשובה)?)$/i.test(label(btn)));
+        };
+
+        const detectRateLimitBanner = () => {
+            const patterns = [
+                /you(?:'ve|\s+have)\s+reached\s+(?:your|our|the)\s+[^.\n]{0,60}limit/i,
+                /you(?:'ve|\s+have)\s+hit\s+(?:your|the)\s+(?:session|usage|message|rate|5[- ]?hour)\s+limit/i,
+                /5[- ]?hour\s+limit\s+reached/i,
+                /reached\s+(?:your|our|the)\s+(?:maximum|current|usage|message|rate|session|plan|plus|pro|free|gpt|claude|gemini)[-\w.\s]{0,30}limit/i,
+                /limit\s+(?:will\s+)?resets?\s+(?:after|at|in|\d)/i,
+                /resets?\s+(?:at\s+|after\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i,
+                /responses\s+will\s+use\s+(?:another|a\s+different)\s+model\s+until\s+your\s+limit\s+resets/i,
+                /too\s+many\s+requests\s+in\s+\d+\s+hour/i,
+                /usage\s+(?:cap|limit)\s+reached|rate\s+limit\s+(?:reached|exceeded)|message\s+limit\s+reached|session\s+limit\s+reached/i,
+                /please\s+try\s+again\s+(?:after|at|in)\s+(?:\d{1,2}:\d{2}|\d+\s*(?:hour|hr|minute|min))/i,
+                /הגעת\s+למגבלת|מגבלת\s+(?:הודעות|שימוש|קצב)|המגבלה\s+תתאפס|יתאפס\s+(?:בשעה|לאחר|בעוד)/i
+            ];
+            const selectors = [
+                '[data-testid*="rate-limit"]', '[data-testid*="usage-limit"]', '[data-testid*="limit-banner"]',
+                '[data-testid*="limit-reached"]', '[data-testid*="message-limit"]', '[data-testid*="session-limit"]',
+                '[data-testid*="limit"]', '[role="alert"]', '[role="status"]',
+                '[data-testid*="banner"]', '[data-testid*="callout"]', '[data-testid*="toast"]',
+                'form [class*="limit"]', 'main [class*="limit"]', 'fieldset [class*="limit"]',
+                'form > div', 'fieldset > div', 'main aside', 'snack-bar-container', '.mat-mdc-snack-bar-label'
+            ];
+            const seen = new Set();
+            for (const selector of selectors) {
+                for (const el of document.querySelectorAll(selector)) {
+                    if (seen.has(el)) continue;
+                    seen.add(el);
+                    if (!visible(el) || !noMessageContainer(el) || el.closest?.('[aria-hidden="true"], [inert]')) continue;
+                    if (el.querySelector?.(adapter.messageContainerSelector)) continue;
+                    const text = norm(el.innerText || el.textContent || '').replace(/\s+/g, ' ');
+                    const testId = String(el.getAttribute?.('data-testid') || '');
+                    const explicitTestId = /rate[-_]?limit|usage[-_]?limit|limit[-_]?banner|limit[-_]?reached|message[-_]?limit|session[-_]?limit/i.test(testId);
+                    if (explicitTestId && text.length <= 600) return { detected: true, text: text.slice(0, 240) || testId };
+                    if (text.length >= 10 && text.length <= 600 && patterns.some(re => re.test(text))) {
+                        return { detected: true, text: text.slice(0, 240) };
+                    }
+                }
+            }
+            return { detected: false, text: '' };
+        };
+
+        const getUserNodes = () => [...document.querySelectorAll(adapter.userMessageSelectors)];
+        const getAssistantCount = () => document.querySelectorAll(adapter.assistantMessageSelectors).length;
+
+        const extractUserText = node => {
+            if (!node) return '';
+            const inner = node.querySelector?.('.whitespace-pre-wrap, [data-message-text], .query-text, p');
+            const raw = norm(inner?.innerText || inner?.textContent || node.innerText || node.textContent || '');
+            return raw.replace(/^(?:you said:|אתה אמרת:)\s*/i, '').trim();
+        };
+        const userMessageMatches = (node, wantedText) => {
+            const wanted = norm(wantedText);
+            if (!wanted || !node) return false;
+            if (extractUserText(node) === wanted) return true;
+            const full = norm(node.innerText || node.textContent || '').replace(/^(?:you said:|אתה אמרת:)\s*/i, '').trim();
+            if (full === wanted) return true;
+            return full.split('\n').map(l => l.trim()).filter(Boolean).includes(wanted);
+        };
+
+        if (mode === 'verify') {
+            const users = getUserNodes();
+            const lastUser = users.at(-1);
+            if (userMessageMatches(lastUser, message)) return reply('DELIVERY_CONFIRMED', 'Last user message matches');
+            return reply('DELIVERY_UNCONFIRMED', `Last user message did not match (${users.length} user messages on page)`);
+        }
+
+        if (mode === 'rate_limit_check') {
+            const userMessageCount = getUserNodes().length;
+            const generating = isGenerating();
+            const composer = findComposer();
+            const composerDisabled = !composer || composer.matches?.(':disabled') || composer.getAttribute('aria-disabled') === 'true';
+            const banner = detectRateLimitBanner();
+            if (banner.detected) {
+                return reply('RATE_LIMITED', banner.text, { rateLimited: true, bannerText: banner.text, composerDisabled, generating, userMessageCount, pathname: location.pathname });
+            }
+            if (generating) return reply('BUSY', 'Assistant is currently generating', { rateLimited: false, composerDisabled, generating: true, userMessageCount, pathname: location.pathname });
+            return reply('NOT_RATE_LIMITED', 'No rate-limit banner detected', { rateLimited: false, composerDisabled, generating: false, userMessageCount, pathname: location.pathname });
+        }
+
+        if (isGenerating()) return reply('BUSY', 'Assistant is currently generating a response');
+        const userMessageCountNow = getUserNodes().length;
+        if (mode === 'queued') {
+            const banner = detectRateLimitBanner();
+            if (banner.detected) return reply('RATE_LIMITED', banner.text, { rateLimited: true, bannerText: banner.text, userMessageCount: userMessageCountNow });
+        }
+        const deadline = Date.now() + 5000;
+        let input = findComposer();
+        while (!input && Date.now() < deadline) { await sleep(300); input = findComposer(); }
+        if (!input) {
+            if (mode === 'proceed' || mode === 'queued') {
+                const banner = detectRateLimitBanner();
+                if (banner.detected) return reply('RATE_LIMITED', banner.text, { rateLimited: true, bannerText: banner.text, composerDisabled: true, userMessageCount: userMessageCountNow });
+            }
+            return reply('NO_COMPOSER', 'Chat input box not found');
+        }
+
+        const modalSelectors = 'dialog[open], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [role="dialog"][data-state="open"]';
+        const modals = [...document.querySelectorAll(modalSelectors)].filter(el => visible(el) && !el.closest?.('[aria-hidden="true"], [inert]'));
+        if (modals.length && typeof document.elementFromPoint === 'function') {
+            const box = input.getBoundingClientRect();
+            const hit = document.elementFromPoint(Math.max(0, Math.min(innerWidth - 1, box.left + box.width / 2)), Math.max(0, Math.min(innerHeight - 1, box.top + box.height / 2)));
+            const container = input.closest('form, fieldset, rich-textarea, input-area-v2') || input;
+            if (!hit || !(hit === container || container.contains?.(hit))) return reply('MODAL', 'A modal dialog is blocking the composer');
+        }
+
+        if (input.matches?.(':disabled') || input.getAttribute('aria-disabled') === 'true') {
+            if (mode === 'proceed' || mode === 'queued') {
+                const banner = detectRateLimitBanner();
+                if (banner.detected) return reply('RATE_LIMITED', banner.text, { rateLimited: true, bannerText: banner.text, composerDisabled: true, userMessageCount: userMessageCountNow });
+            }
+            return reply('DISABLED', 'Composer is disabled');
+        }
+
+        const read = () => ('value' in input ? String(input.value) : String(input.innerText || input.textContent || ''));
+        input.focus();
+        if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
+            const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (!setter) return reply('WRITE_FAILED', 'Unable to write to input element');
+            setter.call(input, message);
+            input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+        } else {
+            const range = document.createRange(); range.selectNodeContents(input);
+            const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+            let inserted = document.execCommand('insertText', false, message);
+            if (!inserted || norm(read()) !== norm(message)) {
+                input.textContent = message;
+                input.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: message }));
+                inserted = norm(read()) === norm(message);
+            }
+            if (!inserted) return reply('WRITE_FAILED', 'Editor rejected inserted text');
+        }
+        if (norm(read()) !== norm(message)) return reply('WRITE_MISMATCH', 'Text in editor did not match target message');
+        await sleep(500);
+        if (norm(read()) !== norm(message)) return reply('WRITE_MISMATCH', 'Editor modified text before send');
+        if (isGenerating()) return reply('BUSY', 'Assistant started generating before send');
+
+        const activeButton = b => visible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !/stop|עצור/i.test(b.getAttribute('aria-label') || '');
+        const findSend = () => {
+            const form = input.closest('form, fieldset, input-area-v2') || document.querySelector('form[data-chatgpt-composer]');
+            for (const root of [form, document]) {
+                if (!root) continue;
+                for (const selector of adapter.sendSelectors) {
+                    if (selector === 'button[type="submit"]' && root === document) continue;
+                    const btn = [...root.querySelectorAll(selector)].find(activeButton);
+                    if (btn) return btn;
+                }
+            }
+            return null;
+        };
+        let send = findSend();
+        const sendDeadline = Date.now() + 4000;
+        while (!send && Date.now() < sendDeadline) { await sleep(250); send = findSend(); }
+        if (!send) return reply('SEND_NOT_FOUND', 'Send button not available');
+
+        const originalLocation = location.href;
+        const beforeUserNodes = getUserNodes();
+        const beforeUserMessages = beforeUserNodes.length;
+        const beforeAssistantMessages = getAssistantCount();
+        const prevLastUserText = extractUserText(beforeUserNodes.at(-1));
+        const wanted = norm(message);
+        const repeatedSameMessage = prevLastUserText === wanted;
+        const readLive = () => {
+            const live = findComposer() || input;
+            return 'value' in live ? String(live.value) : String(live.innerText || live.textContent || '');
+        };
+
+        send.click();
+        const evidence = { sendClicked: true };
+        let emptyComposerPolls = 0;
+        for (let i = 0; i < 25; i++) {
+            await sleep(400);
+            const liveDraft = norm(readLive());
+            const users = getUserNodes();
+            const lastUser = users.at(-1);
+            const assistantsCount = getAssistantCount();
+            const generating = isGenerating();
+            if (!liveDraft) emptyComposerPolls++; else emptyComposerPolls = 0;
+
+            if (users.length > beforeUserMessages && (userMessageMatches(lastUser, wanted) || !liveDraft)) {
+                return reply('SENT', 'Message confirmed in conversation', evidence);
+            }
+            if (!repeatedSameMessage && userMessageMatches(lastUser, wanted)) {
+                return reply('SENT', 'Last user message matches sent text', evidence);
+            }
+            if (!liveDraft && (generating || assistantsCount > beforeAssistantMessages || location.href !== originalLocation)) {
+                return reply('SENT', 'Composer cleared and assistant responded', evidence);
+            }
+            if (emptyComposerPolls >= 4) {
+                return reply('SENT', 'Composer cleared after clicking Send', evidence);
+            }
+        }
+        return reply('SEND_NOT_ACCEPTED', 'Clicked Send but UI did not confirm delivery', evidence);
+    })();
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    (async () => {
+        const p = normalizePlatform(message?.platform);
+        switch (message?.type) {
+            case 'GET_STATUS': return getStatus(p, message.windowId, { includeLogs: message.includeLogs !== false });
+            case 'GET_LOGS': return readPlatformLogs(p, Math.max(1, Math.min(MAX_LOGS_PER_SCOPE, Number(message.limit) || 20)));
+            case 'SET_ACTIVE_PLATFORM': {
+                await chrome.storage.local.set({ activePlatform: p });
+                return { activePlatform: p };
+            }
+            case 'START': return startMonitor(p, message.settings);
+            case 'STOP': return stopMonitor(p);
+            case 'SAVE_SETTINGS': return saveSettings(p, message.settings);
+            case 'RUN_NOW': return runNow(p);
+            case 'SCAN_NOW': return scanRateLimits(p, { logSummary: true, updateScanAt: true });
+            case 'SET_PING_TAB': return setPingTab(p, message.tabId);
+            case 'SET_NEXT_RESET': return setNextReset(p, { dueAt: message.dueAt, remainingMinutes: message.remainingMinutes });
+            case 'ADD_QUEUED_MESSAGE': return addQueuedMessage(p, message.windowId, { text: message.text, targetTabId: message.targetTabId, targetWindowId: message.targetWindowId });
+            case 'REMOVE_QUEUED_MESSAGE': return removeQueuedMessage(p, message.id);
+            case 'MOVE_QUEUED_MESSAGE': return moveQueuedMessage(p, message.id, message.direction);
+            case 'CLEAR_QUEUE': return clearQueue(p);
+            case 'CLEAR_LOGS': return serializeWrite(async () => { await clearPlatformLogs(p); return { cleared: true }; });
+            default: throw new Error('Unknown action');
+        }
+    })().then(data => sendResponse({ ok: true, data })).catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
+    return true;
+});
+
+chrome.alarms.onAlarm.addListener(alarm => {
+    const p = platformFromAlarmName(alarm.name);
+    if (p) {
+        tick(p).catch(error => console.warn(`[AI 5h Window:${p}]`, error));
+    }
+});
+
+async function restoreOnStartup() {
+    await serializeWrite(async () => {
+        const state = await readAllState();
+        const nextMonitors = {};
+        for (const id of PLATFORM_IDS) {
+            const prev = state.platformMonitors[id];
+            const mon = {
+                ...prev,
+                cycle: prev.cycle?.status === 'running' ? null : (prev.cycle || null)
+            };
+            nextMonitors[id] = mon;
+            const manualPending = mon.cycle?.manual && ['retrying', 'verifying'].includes(mon.cycle.status);
+            if (mon.running || mon.queueDraining || manualPending) {
+                await chrome.alarms.create(alarmNameForPlatform(id), { delayInMinutes: 0.5, periodInMinutes: 0.5 });
+            } else {
+                await chrome.alarms.clear(alarmNameForPlatform(id));
+            }
+        }
+        await chrome.storage.local.set({
+            platformMonitors: nextMonitors,
+            platformQueues: state.platformQueues,
+            platformSettings: state.platformSettings
+        });
+        await updateBadge(nextMonitors);
+    });
+}
+
+chrome.runtime.onStartup.addListener(() => restoreOnStartup().catch(console.warn));
+chrome.runtime.onInstalled.addListener(() => restoreOnStartup().catch(console.warn));

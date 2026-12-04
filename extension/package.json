@@ -1,0 +1,9 @@
+{
+  "name": "ai-5h-window-extension",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

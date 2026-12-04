@@ -1,0 +1,181 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { alarmNameForPlatform, MINUTE_MS } from '../core.js';
+
+function mockChrome(initialTabs) {
+    const local = {}, alarms = new Map(), histories = [], events = {};
+    let badgeText = '';
+    let nextTabId = 100;
+    const tabSets = structuredClone(initialTabs || {
+        101: [
+            { id: 1, windowId: 101, title: 'ChatGPT Project', url: 'https://chatgpt.com/c/a', status: 'complete' },
+            { id: 2, windowId: 101, title: 'Claude Code Session', url: 'https://claude.ai/code/s1', status: 'complete' },
+            { id: 3, windowId: 101, title: 'Gemini Research', url: 'https://gemini.google.com/app/g1', status: 'complete' }
+        ],
+        202: [
+            { id: 4, windowId: 202, title: 'Claude Chat Win2', url: 'https://claude.ai/chat/c2', status: 'complete' }
+        ]
+    });
+    const scanReplies = new Map();
+    const proceedReplies = new Map();
+    const queuedReplies = new Map();
+    const pingReplies = new Map();
+    const tabsById = id => Object.values(tabSets).flat().find(t => t.id === id);
+    const store = state => ({
+        get: async keys => keys === null ? structuredClone(state) : Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in state).map(k => [k, structuredClone(state[k])])),
+        set: async values => Object.assign(state, structuredClone(values)),
+        remove: async keys => { for (const k of Array.isArray(keys) ? keys : [keys]) delete state[k]; }
+    });
+    globalThis.chrome = {
+        storage: { local: store(local) },
+        alarms: {
+            create: async (name, cfg) => { alarms.set(name, cfg); },
+            get: async name => (alarms.has(name) ? { name, ...alarms.get(name) } : undefined),
+            clear: async name => alarms.delete(name),
+            getAll: async () => [...alarms].map(([name]) => ({ name })),
+            onAlarm: { addListener: fn => { events.onAlarm = fn; } }
+        },
+        windows: {
+            get: async id => { if (!tabSets[id]) throw Error('No window'); return { id, type: 'normal' }; }
+        },
+        tabs: {
+            query: async (q = {}) => structuredClone(q.windowId !== undefined ? (tabSets[q.windowId] || []) : Object.values(tabSets).flat()),
+            get: async id => { const tab = tabsById(id); if (!tab) throw Error('Tab closed'); return structuredClone(tab); },
+            create: async ({ windowId, url, active }) => {
+                const resolvedWin = windowId || Number(Object.keys(tabSets)[0]) || 101;
+                const tab = { id: ++nextTabId, windowId: resolvedWin, title: 'New Chat', url, status: 'complete', active: !!active };
+                tabSets[resolvedWin] = [...(tabSets[resolvedWin] || []), tab];
+                histories.push({ type: 'create', tabId: tab.id, windowId: resolvedWin, url });
+                return structuredClone(tab);
+            },
+            reload: async id => { histories.push({ type: 'reload', tabId: id }); }
+        },
+        scripting: {
+            executeScript: async ({ target, args }) => {
+                const [message, mode, platform] = args;
+                histories.push({ type: mode, tabId: target.tabId, message, platform });
+                if (mode === 'rate_limit_check') {
+                    const r = scanReplies.get(target.tabId);
+                    return [{ result: typeof r === 'function' ? r() : (r || { code: 'NOT_RATE_LIMITED', rateLimited: false, userMessageCount: 3 }) }];
+                }
+                if (mode === 'proceed') {
+                    const r = proceedReplies.get(target.tabId);
+                    return [{ result: typeof r === 'function' ? r() : (r || { code: 'SENT', detail: 'Proceed sent' }) }];
+                }
+                if (mode === 'queued') {
+                    const r = queuedReplies.get(target.tabId);
+                    return [{ result: typeof r === 'function' ? r() : (r || { code: 'SENT', detail: 'Queued sent' }) }];
+                }
+                if (mode === 'ping') {
+                    const r = pingReplies.get(target.tabId);
+                    return [{ result: typeof r === 'function' ? r() : (r || { code: 'SENT', detail: 'Ping sent' }) }];
+                }
+                return [{ result: { code: 'DELIVERY_CONFIRMED' } }];
+            }
+        },
+        action: {
+            setBadgeText: async ({ text }) => { badgeText = text; },
+            setBadgeBackgroundColor: async () => {}
+        },
+        runtime: {
+            onMessage: { addListener: fn => { events.onMessage = fn; } },
+            onStartup: { addListener: fn => { events.onStartup = fn; } },
+            onInstalled: { addListener: fn => { events.onInstalled = fn; } }
+        }
+    };
+    return {
+        local, alarms, histories, events, tabSets, scanReplies, proceedReplies, queuedReplies, pingReplies,
+        getBadge: () => badgeText,
+        send: message => new Promise(resolve => events.onMessage(message, {}, resolve)),
+        alarm: async platform => {
+            events.onAlarm({ name: alarmNameForPlatform(platform) });
+            await new Promise(resolve => setTimeout(resolve, 30));
+        }
+    };
+}
+
+async function withClock(f) {
+    const original = Date.now;
+    let now = 1_800_000_000_000;
+    Date.now = () => now;
+    try { return await f({ setMinutes: m => { now = 1_800_000_000_000 + m * MINUTE_MS; } }); }
+    finally { Date.now = original; }
+}
+
+test('ChatGPT, Claude, and Gemini run independent 5h clocks, alarms, queues, and badge counts', () => withClock(async clock => {
+    const stub = mockChrome();
+    await import('../background.js?v3-multi');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    // Start ChatGPT (5h), Sync Claude (2h), Start Gemini (5h)
+    await call({ type: 'START', platform: 'chatgpt', settings: { windowMinutes: 300 } });
+    assert.equal(stub.getBadge(), '5h');
+    await call({ type: 'SET_NEXT_RESET', platform: 'claude', remainingMinutes: 120 });
+    assert.equal(stub.getBadge(), '2x5h');
+    await call({ type: 'START', platform: 'gemini', settings: { windowMinutes: 300 } });
+    assert.equal(stub.getBadge(), '3x5h');
+
+    // Claude Code tab (id 2) is paused on 5h limit banner
+    stub.scanReplies.set(2, { code: 'RATE_LIMITED', rateLimited: true, bannerText: '5-hour limit reached - resets in 2 hours', userMessageCount: 6 });
+
+    // At t = 120m: Claude fires "proceed" ONLY into Claude tab 2; ChatGPT & Gemini untouched!
+    clock.setMinutes(120);
+    await stub.alarm('claude');
+    assert.deepEqual(stub.histories.filter(h => h.type === 'proceed').map(x => [x.platform, x.tabId, x.message]), [['claude', 2, 'proceed']]);
+    assert.equal(stub.histories.filter(h => h.platform === 'chatgpt').length, 0);
+    assert.equal(stub.histories.filter(h => h.platform === 'gemini').length, 0);
+
+    // Claude automatically rescheduled for +5h (t = 420m) and keeps cycling!
+    const claudeStatus = await call({ type: 'GET_STATUS', platform: 'claude', windowId: 101 });
+    assert.equal(claudeStatus.monitor.running, true);
+    assert.equal(claudeStatus.monitor.nextResetAt, 1_800_000_000_000 + 420 * MINUTE_MS);
+
+    // At t = 300m: Gemini fires "hi" reusing existing Gemini tab 3 (zero new tabs)
+    clock.setMinutes(300);
+    await stub.alarm('gemini');
+    assert.deepEqual(stub.histories.filter(h => h.type === 'ping' && h.platform === 'gemini').map(x => [x.tabId, x.message]), [[3, 'hi']]);
+    assert.equal(stub.histories.filter(h => h.type === 'create').length, 0);
+
+    // At t = 420m: Claude Cycle 2 fires "hi" reusing existing Claude tab!
+    stub.scanReplies.set(2, { code: 'NOT_RATE_LIMITED', rateLimited: false, userMessageCount: 7 });
+    clock.setMinutes(420);
+    await stub.alarm('claude');
+    assert.equal(stub.histories.filter(h => h.type === 'ping' && h.platform === 'claude').length, 1);
+    assert.equal((await call({ type: 'GET_STATUS', platform: 'claude', windowId: 101 })).monitor.nextResetAt, 1_800_000_000_000 + 720 * MINUTE_MS);
+}));
+
+test('Claude and Gemini future queues drain independently and open platform-specific New chat URLs', () => withClock(async clock => {
+    const stub = mockChrome();
+    await import('../background.js?v3-queues');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    await call({ type: 'START', platform: 'claude', settings: { windowMinutes: 300 } });
+    await call({ type: 'ADD_QUEUED_MESSAGE', platform: 'claude', windowId: 101, targetTabId: 4, text: 'Claude Win2 task 1' });
+    await call({ type: 'ADD_QUEUED_MESSAGE', platform: 'claude', windowId: 101, targetTabId: null, text: 'Claude brand new chat' });
+
+    clock.setMinutes(300);
+    await stub.alarm('claude');
+
+    assert.equal(stub.histories.filter(h => h.type === 'create' && h.url === 'https://claude.ai/new').length, 1);
+    assert.ok(stub.histories.some(h => h.platform === 'claude' && h.tabId === 4 && h.message === 'Claude Win2 task 1'));
+    assert.equal((await call({ type: 'GET_STATUS', platform: 'claude', windowId: 101 })).messageQueue.length, 0);
+}));
+
+test('onStartup and onInstalled preserve running timers across all platforms', () => withClock(async () => {
+    const stub = mockChrome();
+    await import('../background.js?v3-persist');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    await call({ type: 'SET_NEXT_RESET', platform: 'chatgpt', remainingMinutes: 240 });
+    await call({ type: 'SET_NEXT_RESET', platform: 'claude', remainingMinutes: 420 });
+
+    stub.alarms.clear();
+    stub.events.onStartup();
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    assert.equal(stub.alarms.has(alarmNameForPlatform('chatgpt')), true);
+    assert.equal(stub.alarms.has(alarmNameForPlatform('claude')), true);
+    assert.equal(stub.alarms.has(alarmNameForPlatform('gemini')), false);
+    assert.equal(stub.getBadge(), '2x5h');
+    assert.equal((await call({ type: 'GET_STATUS', platform: 'claude', windowId: 202 })).monitor.running, true);
+}));
