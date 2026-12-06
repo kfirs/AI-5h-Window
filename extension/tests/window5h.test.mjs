@@ -179,3 +179,24 @@ test('onStartup and onInstalled preserve running timers across all platforms', (
     assert.equal(stub.getBadge(), '2x5h');
     assert.equal((await call({ type: 'GET_STATUS', platform: 'claude', windowId: 202 })).monitor.running, true);
 }));
+
+test('Antigravity tabs are grouped under Gemini and can be targeted as the Gemini ping tab', () => withClock(async clock => {
+    const stub = mockChrome({
+        101: [
+            { id: 30, windowId: 101, title: 'Antigravity Session', url: 'https://antigravity.google.com/remote/8445b243', status: 'complete' }
+        ]
+    });
+    await import('../background.js?v3-antigravity');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    const status = await call({ type: 'GET_STATUS', platform: 'gemini', windowId: 101 });
+    assert.equal(status.tabs.length, 1);
+    assert.equal(status.tabs[0].id, 30);
+
+    await call({ type: 'SET_PING_TAB', platform: 'gemini', tabId: 30 });
+    await call({ type: 'START', platform: 'gemini', settings: { windowMinutes: 300 } });
+    clock.setMinutes(300);
+    await stub.alarm('gemini');
+
+    assert.deepEqual(stub.histories.filter(h => h.type === 'ping' && h.platform === 'gemini').map(x => [x.tabId, x.message]), [[30, 'hi']]);
+}));

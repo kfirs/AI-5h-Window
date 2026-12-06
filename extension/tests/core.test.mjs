@@ -15,6 +15,7 @@ test('supports ChatGPT, Claude (including Claude Code web), and Gemini URLs accu
     assert.equal(detectPlatformFromUrl('https://claude.ai/chat/abc'), 'claude');
     assert.equal(detectPlatformFromUrl('https://claude.ai/code/session-1'), 'claude');
     assert.equal(detectPlatformFromUrl('https://gemini.google.com/app/xyz'), 'gemini');
+    assert.equal(detectPlatformFromUrl('https://antigravity.google.com/remote/8445b243-38dd-4afe-9cea-db27a0b27929'), 'gemini');
 
     assert.equal(detectPlatformFromUrl('http://claude.ai/chat/abc'), null);
     assert.equal(detectPlatformFromUrl('https://evil-claude.ai/'), null);
@@ -22,6 +23,7 @@ test('supports ChatGPT, Claude (including Claude Code web), and Gemini URLs accu
 
     assert.equal(isPlatformUrl('https://claude.ai/code', 'claude'), true);
     assert.equal(isPlatformUrl('https://claude.ai/code', 'chatgpt'), false);
+    assert.equal(isPlatformUrl('https://antigravity.google.com/remote/abc', 'gemini'), true);
     assert.equal(normalizePlatform('CLAUDE'), 'claude');
     assert.equal(normalizePlatform('unknown'), 'chatgpt');
 });
@@ -39,6 +41,7 @@ test('parseRateLimitResetAt parses ChatGPT, Claude, and Gemini banner formats', 
     assert.equal(parseRateLimitResetAt('Your limit resets in 2 hours and 15 minutes.', base), base + 135 * MINUTE_MS);
     assert.equal(parseRateLimitResetAt('5-hour limit reached - resets 3:45 PM', base), new Date(2026, 4, 10, 15, 45, 0, 0).getTime());
     assert.equal(parseRateLimitResetAt("You've hit your session limit · resets 2pm", base), new Date(2026, 4, 10, 14, 0, 0, 0).getTime());
+    assert.equal(parseRateLimitResetAt('Quota refreshes at 5:15 PM', base), new Date(2026, 4, 10, 17, 15, 0, 0).getTime());
     assert.equal(parseRateLimitResetAt('Please try again after 15:30', base), new Date(2026, 4, 10, 15, 30, 0, 0).getTime());
     assert.equal(parseRateLimitResetAt('No time mentioned here', base), null);
 });

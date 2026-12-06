@@ -13,7 +13,7 @@ On every 5-hour reset (cycling continuously until stopped):
 
 ## Repository Layout
 
-- `extension/` — Chrome / Edge Manifest V3 extension (**AI 5h Window v3.0.0**)
+- `extension/` — Chrome / Edge Manifest V3 extension (**AI 5h Window v3.0.1**)
 - `cli/` — Zero-dependency Node.js CLI companion (**AI 5h CLI v1.0.0**) for **Claude Code CLI** and **OpenAI Codex CLI**
 
 ---
@@ -21,7 +21,7 @@ On every 5-hour reset (cycling continuously until stopped):
 ## 1. Browser Extension (`extension/`)
 
 ### Features
-- **Independent 5-hour timers** for **ChatGPT** (`chatgpt.com`), **Claude / Claude Code Web** (`claude.ai`, `claude.ai/code`), and **Gemini** (`gemini.google.com`).
+- **Independent 5-hour timers** for **ChatGPT** (`chatgpt.com`), **Claude / Claude Code Web** (`claude.ai`, `claude.ai/code`), and **Gemini / Antigravity** (`gemini.google.com`, `antigravity.google.com`).
 - **Account-wide & persistent:** Shared across all browser windows and survives browser restarts & extension reloads — only stops when you click **Stop**.
 - **Flexible sync:** Set `Reset in` (`2h 0m`) or `Reset at` (`06:30`) to align with an active window or skip overnight hours. Clicking **Sync** starts the timer immediately and protects your manual schedule from banner overwrites.
 - **Future Messages Queue:** Queue prompts for specific tabs across any browser window or `+ New chat`; messages to the same tab drain strictly one by one after each reply finishes.

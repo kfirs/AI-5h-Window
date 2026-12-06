@@ -26,11 +26,11 @@ export const PLATFORMS = Object.freeze({
         id: 'gemini',
         name: 'Gemini',
         shortName: 'Gemini',
-        subtitle: '5-hour rolling compute window on gemini.google.com',
+        subtitle: 'Shared 5h clock on gemini.google.com & antigravity.google.com',
         newChatUrl: 'https://gemini.google.com/app',
-        domainsLabel: 'gemini.google.com',
+        domainsLabel: 'gemini.google.com / antigravity.google.com',
         checkOrigin: 'https://gemini.google.com/*',
-        origins: Object.freeze(['https://gemini.google.com/*'])
+        origins: Object.freeze(['https://gemini.google.com/*', 'https://antigravity.google.com/*'])
     })
 });
 
@@ -69,7 +69,7 @@ export function detectPlatformFromUrl(url) {
         const h = parsed.hostname.toLowerCase();
         if (h === 'chatgpt.com' || h.endsWith('.chatgpt.com') || h === 'chat.openai.com') return 'chatgpt';
         if (h === 'claude.ai' || h.endsWith('.claude.ai')) return 'claude';
-        if (h === 'gemini.google.com') return 'gemini';
+        if (h === 'gemini.google.com' || h === 'antigravity.google.com') return 'gemini';
         return null;
     } catch {
         return null;
@@ -124,7 +124,7 @@ export function parseRateLimitResetAt(bannerText, now = Date.now()) {
         const deltaMs = (hours * 60 + mins) * MINUTE_MS;
         if (deltaMs > 0 && deltaMs <= 12 * 60 * MINUTE_MS) return now + deltaMs;
     }
-    const clock = text.match(/(?:resets?(?:\s+(?:at|after))?|after|at|until|בשעה|אחרי|לאחר)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i);
+    const clock = text.match(/(?:(?:resets?|refresh(?:es)?)(?:\s+(?:at|after))?|after|at|until|בשעה|אחרי|לאחר)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i);
     if (clock) {
         let hour = Number(clock[1]);
         const minute = Number(clock[2] || 0);

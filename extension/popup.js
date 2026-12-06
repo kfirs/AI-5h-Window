@@ -358,7 +358,8 @@ async function checkHostPermissions() {
     if (!chrome.permissions?.contains) return;
     const meta = getPlatform(activePlatform);
     try {
-        const granted = await chrome.permissions.contains({ origins: [meta.checkOrigin] });
+        const origins = Array.isArray(meta.origins) && meta.origins.length ? [...meta.origins] : [meta.checkOrigin];
+        const granted = await chrome.permissions.contains({ origins });
         $('permText').innerHTML = `Site access to <strong>${meta.domainsLabel}</strong> is not granted.`;
         $('permBanner').hidden = granted;
     } catch { /* ignore */ }

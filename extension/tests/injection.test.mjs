@@ -221,3 +221,47 @@ test('ChatGPT adapter ignores limit text inside conversation turns and confirms 
     const sent = await runInjected(root, 'hi', 'ping', 'chatgpt', 'https://chatgpt.com/c/1');
     assert.equal(sent.code, 'SENT');
 });
+
+test('Gemini / Antigravity adapter ignores "Send feedback", detects quota banners, and supports Enter fallback', async () => {
+    const root = new FakeEl('body');
+    const header = root.append(new FakeEl('header'));
+    let feedbackClicks = 0;
+    const feedbackBtn = header.append(new FakeEl('button', { 'aria-label': 'Send feedback' }));
+    feedbackBtn.addEventListener('click', () => { feedbackClicks++; });
+
+    const main = root.append(new FakeEl('main'));
+    const quotaBanner = main.append(new FakeEl('div', { role: 'alert' }, 'Model quota limit reached — quota refreshes at 5:15 PM'));
+    const composerWrap = main.append(new FakeEl('div', { class: 'chat-composer' }));
+    const textarea = composerWrap.append(new FakeEl('textarea', { placeholder: 'Ask anything' }));
+
+    const scan = await runInjected(root, '', 'rate_limit_check', 'gemini', 'https://antigravity.google.com/remote/8445b243');
+    assert.equal(scan.code, 'RATE_LIMITED');
+    assert.match(scan.bannerText, /quota/i);
+
+    // Clear banner; no send button present -> must NOT click "Send feedback", must submit via Enter
+    quotaBanner._visible = false;
+    let submittedText = '';
+    textarea.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter') {
+            submittedText = textarea.value;
+            textarea.value = '';
+        }
+    });
+
+    const sentViaEnter = await runInjected(root, 'hi', 'ping', 'gemini', 'https://antigravity.google.com/remote/8445b243');
+    assert.equal(sentViaEnter.code, 'SENT');
+    assert.equal(submittedText, 'hi');
+    assert.equal(feedbackClicks, 0);
+
+    // If a Send button exists but click does not submit, Enter fallback kicks in cleanly
+    const brokenSendBtn = composerWrap.append(new FakeEl('button', { 'aria-label': 'Send message' }));
+    let brokenClicks = 0;
+    brokenSendBtn.addEventListener('click', () => { brokenClicks++; });
+    submittedText = '';
+
+    const sentAfterFallback = await runInjected(root, 'proceed', 'proceed', 'gemini', 'https://antigravity.google.com/remote/8445b243');
+    assert.equal(sentAfterFallback.code, 'SENT');
+    assert.equal(brokenClicks, 1);
+    assert.equal(submittedText, 'proceed');
+    assert.equal(feedbackClicks, 0);
+});

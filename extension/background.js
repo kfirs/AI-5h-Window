@@ -551,7 +551,7 @@ function isConversationUrl(url, platformId) {
     try {
         const pathname = new URL(url).pathname;
         if (platformId === 'claude') return /(?:^|\/)(?:chat|code)\/[^/]+/.test(pathname);
-        if (platformId === 'gemini') return /(?:^|\/)app\/[^/]+/.test(pathname);
+        if (platformId === 'gemini') return /(?:^|\/)(?:app|remote)\/[^/]+/.test(pathname);
         return /(?:^|\/)c\/[^/]+/.test(pathname);
     } catch {
         return false;
@@ -1045,7 +1045,7 @@ async function tick(platformId) {
     }
 }
 
-// Self-contained content-script function injected into ChatGPT, Claude (including Claude Code web), or Gemini tabs.
+// Self-contained content-script function injected into ChatGPT, Claude (including Claude Code web), or Gemini (including Antigravity) tabs.
 function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgpt') {
     return (async () => {
         const reply = (code, detail = '', extra = {}) => ({ code, detail, ...extra });
@@ -1053,6 +1053,52 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         const visible = el => !!el && !!el.getClientRects?.().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
         const norm = text => String(text || '').replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').replace(/\u200b/g, '').trim();
         const label = el => norm(`${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('title') || ''} ${el.innerText || el.textContent || ''}`).replace(/\s+/g, ' ');
+        const parentOf = el => el?.parentElement || el?.parent || el?.getRootNode?.()?.host || null;
+
+        let cachedDocRoots = null;
+        let cachedDocRootsAt = 0;
+        const getSearchRoots = root => {
+            const now = Date.now();
+            if (root === document && cachedDocRoots && now - cachedDocRootsAt < 300) return cachedDocRoots;
+            const roots = [];
+            const queue = [root];
+            const seen = new Set();
+            while (queue.length) {
+                const cur = queue.shift();
+                if (!cur || seen.has(cur)) continue;
+                seen.add(cur);
+                roots.push(cur);
+                if (cur.querySelectorAll) {
+                    for (const el of cur.querySelectorAll('*')) {
+                        if (el.shadowRoot && !seen.has(el.shadowRoot)) queue.push(el.shadowRoot);
+                    }
+                }
+            }
+            if (root === document) { cachedDocRoots = roots; cachedDocRootsAt = now; }
+            return roots;
+        };
+        const queryAllDeep = (root, selector) => {
+            const out = [];
+            const seen = new Set();
+            for (const r of getSearchRoots(root)) {
+                if (!r?.querySelectorAll) continue;
+                try {
+                    for (const el of r.querySelectorAll(selector)) {
+                        if (!seen.has(el)) { seen.add(el); out.push(el); }
+                    }
+                } catch { /* ignore unsupported selector */ }
+            }
+            return out;
+        };
+        const hasAncestorMatching = (el, selector) => {
+            let cur = el;
+            while (cur) {
+                if (cur.matches?.(selector)) return true;
+                if (cur.closest?.(selector)) return true;
+                cur = cur.getRootNode?.()?.host || null;
+            }
+            return false;
+        };
 
         const ADAPTERS = {
             chatgpt: {
@@ -1119,78 +1165,124 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                     '.ql-editor[contenteditable="true"]',
                     '[aria-label*="Enter a prompt" i][contenteditable="true"]',
                     '[aria-label*="Ask Gemini" i][contenteditable="true"]',
+                    '[aria-label*="Ask anything" i]',
                     'input-area-v2 [contenteditable="true"]',
+                    '[data-lexical-editor="true"]',
+                    '.ProseMirror[contenteditable="true"]',
+                    'form textarea',
+                    'main textarea',
+                    'textarea[placeholder]',
+                    'textarea',
                     'main [role="textbox"][contenteditable="true"]',
-                    'form textarea', 'main textarea', '[role="textbox"][contenteditable="true"]'
+                    '[role="textbox"][contenteditable="true"]',
+                    '[role="textbox"][contenteditable="plaintext-only"]',
+                    '[contenteditable="plaintext-only"]',
+                    '[contenteditable="true"][data-placeholder]',
+                    '[contenteditable="true"]'
                 ],
                 sendSelectors: [
-                    'button.send-button', 'button[aria-label="Send message"]',
-                    'button[aria-label="Send"]', 'button[aria-label*="Send" i]',
-                    '.send-button-container button', 'button[data-testid="send-button"]',
+                    'button.send-button',
+                    'button[data-testid="send-button"]',
+                    'button[data-testid="submit-button"]',
+                    'button[aria-label="Send message"]',
+                    'button[aria-label="Send prompt"]',
+                    'button[aria-label="Send"]',
+                    'button[aria-label="Submit"]',
+                    'button[aria-label="Submit prompt"]',
+                    'button[aria-label="Submit message"]',
+                    'button[title="Send"]',
+                    'button[title="Send message"]',
+                    '.send-button-container button',
                     'button[type="submit"]'
                 ],
                 stopSelectors: [
                     'button.stop-button', 'button[aria-label="Stop response"]',
-                    'button[aria-label="Stop generating"]', 'button[aria-label*="Stop" i]',
+                    'button[aria-label="Stop generating"]', 'button[aria-label="Stop agent"]',
+                    'button[aria-label="Stop"]', 'button[data-testid="stop-button"]',
                     'mat-icon[fonticon="stop"]', '[data-is-streaming="true"]'
                 ],
-                userMessageSelectors: 'user-query, .user-query-container, [data-message-author-role="user"], .query-text',
-                assistantMessageSelectors: 'model-response, response-container, [data-message-author-role="assistant"], .model-response-text',
-                messageContainerSelector: 'user-query, model-response, response-container, [data-message-author-role]'
+                userMessageSelectors: 'user-query, .user-query-container, [data-message-author-role="user"], [data-testid="user-message"], [data-role="user"], [data-author="user"], .query-text',
+                assistantMessageSelectors: 'model-response, response-container, [data-message-author-role="assistant"], [data-testid="assistant-message"], [data-role="assistant"], [data-author="assistant"], .model-response-text',
+                messageContainerSelector: 'user-query, model-response, response-container, [data-message-author-role], [data-testid="user-message"], [data-testid="assistant-message"], [data-role="user"], [data-role="assistant"]'
             }
         };
 
         const adapter = ADAPTERS[platform] || ADAPTERS.chatgpt;
-        const noMessageContainer = el => !el.closest?.(adapter.messageContainerSelector);
+        const noMessageContainer = el => !hasAncestorMatching(el, adapter.messageContainerSelector);
         const findVisible = selectors => {
             for (const selector of selectors) {
-                const candidate = [...document.querySelectorAll(selector)].find(visible);
+                const candidate = queryAllDeep(document, selector).find(visible);
                 if (candidate) return candidate;
             }
             return null;
         };
 
+        const isSearchOrFilter = el => {
+            const role = (el.getAttribute?.('role') || '').toLowerCase();
+            const type = (el.getAttribute?.('type') || '').toLowerCase();
+            if (role === 'searchbox' || type === 'search') return true;
+            const hint = `${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('placeholder') || ''} ${el.getAttribute?.('data-placeholder') || ''} ${el.getAttribute?.('name') || ''}`;
+            return /\b(?:search|filter|find)\b/i.test(hint);
+        };
+        const isEditable = el => {
+            const tag = (el.tagName || '').toUpperCase();
+            if (tag === 'TEXTAREA' || tag === 'INPUT') return true;
+            const ce = el.getAttribute?.('contenteditable');
+            return ce === '' || ce === 'true' || ce === 'plaintext-only' || el.isContentEditable === true;
+        };
+        const GENERIC_INPUT_SELECTORS = new Set([
+            'textarea', 'textarea[placeholder]', '[contenteditable="true"]',
+            '[contenteditable="plaintext-only"]', '[role="textbox"][contenteditable="true"]',
+            '[role="textbox"][contenteditable="plaintext-only"]'
+        ]);
         const findComposer = () => {
             for (const selector of adapter.inputSelectors) {
-                const input = [...document.querySelectorAll(selector)].find(el => visible(el) && noMessageContainer(el) && !el.closest?.('[aria-hidden="true"]'));
-                if (input) return input;
+                const candidates = queryAllDeep(document, selector).filter(el =>
+                    visible(el) && isEditable(el) && !isSearchOrFilter(el) && noMessageContainer(el) && !hasAncestorMatching(el, '[aria-hidden="true"]')
+                );
+                if (!candidates.length) continue;
+                if (candidates.length > 1 && GENERIC_INPUT_SELECTORS.has(selector)) {
+                    candidates.sort((a, b) => (b.getBoundingClientRect?.().top || 0) - (a.getBoundingClientRect?.().top || 0));
+                }
+                return candidates[0];
             }
             return null;
         };
 
         const isGenerating = () => {
             if (findVisible(adapter.stopSelectors)) return true;
-            return [...document.querySelectorAll('button')].some(btn => visible(btn) && /^(stop(?: generating| streaming| response| creating)?|stop response generation|עצור(?: יצירה| תשובה| תגובה)?|הפסק(?: יצירה| תשובה)?)$/i.test(label(btn)));
+            return queryAllDeep(document, 'button').some(btn => visible(btn) && /^(stop(?: generating| streaming| response| creating| agent)?|stop response generation|עצור(?: יצירה| תשובה| תגובה)?|הפסק(?: יצירה| תשובה)?)$/i.test(label(btn)));
         };
 
         const detectRateLimitBanner = () => {
             const patterns = [
-                /you(?:'ve|\s+have)\s+reached\s+(?:your|our|the)\s+[^.\n]{0,60}limit/i,
-                /you(?:'ve|\s+have)\s+hit\s+(?:your|the)\s+(?:session|usage|message|rate|5[- ]?hour)\s+limit/i,
-                /5[- ]?hour\s+limit\s+reached/i,
-                /reached\s+(?:your|our|the)\s+(?:maximum|current|usage|message|rate|session|plan|plus|pro|free|gpt|claude|gemini)[-\w.\s]{0,30}limit/i,
-                /limit\s+(?:will\s+)?resets?\s+(?:after|at|in|\d)/i,
-                /resets?\s+(?:at\s+|after\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i,
-                /responses\s+will\s+use\s+(?:another|a\s+different)\s+model\s+until\s+your\s+limit\s+resets/i,
+                /you(?:'ve|\s+have)\s+reached\s+(?:your|our|the)\s+[^.\n]{0,60}(?:limit|quota)/i,
+                /you(?:'ve|\s+have)\s+hit\s+(?:your|the)\s+(?:session|usage|message|rate|5[- ]?hour)\s+(?:limit|quota)/i,
+                /5[- ]?hour\s+(?:limit|quota)\s+(?:reached|exceeded|exhausted)/i,
+                /reached\s+(?:your|our|the)\s+(?:maximum|current|usage|message|rate|session|plan|plus|pro|free|gpt|claude|gemini|model)[-\w.\s]{0,30}(?:limit|quota)/i,
+                /(?:limit|quota)\s+(?:will\s+)?(?:resets?|refresh(?:es)?)\s+(?:after|at|in|\d)/i,
+                /(?:resets?|refresh(?:es)?)\s+(?:at\s+|after\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i,
+                /responses\s+will\s+use\s+(?:another|a\s+different)\s+model\s+until\s+your\s+(?:limit|quota)\s+resets/i,
                 /too\s+many\s+requests\s+in\s+\d+\s+hour/i,
-                /usage\s+(?:cap|limit)\s+reached|rate\s+limit\s+(?:reached|exceeded)|message\s+limit\s+reached|session\s+limit\s+reached/i,
+                /usage\s+(?:cap|limit)\s+reached|rate\s+limit\s+(?:reached|exceeded)|message\s+limit\s+reached|session\s+limit\s+reached|quota\s+(?:limit\s+)?(?:reached|exceeded|exhausted)/i,
                 /please\s+try\s+again\s+(?:after|at|in)\s+(?:\d{1,2}:\d{2}|\d+\s*(?:hour|hr|minute|min))/i,
                 /הגעת\s+למגבלת|מגבלת\s+(?:הודעות|שימוש|קצב)|המגבלה\s+תתאפס|יתאפס\s+(?:בשעה|לאחר|בעוד)/i
             ];
             const selectors = [
                 '[data-testid*="rate-limit"]', '[data-testid*="usage-limit"]', '[data-testid*="limit-banner"]',
                 '[data-testid*="limit-reached"]', '[data-testid*="message-limit"]', '[data-testid*="session-limit"]',
-                '[data-testid*="limit"]', '[role="alert"]', '[role="status"]',
+                '[data-testid*="limit"]', '[data-testid*="quota"]', '[role="alert"]', '[role="status"]',
                 '[data-testid*="banner"]', '[data-testid*="callout"]', '[data-testid*="toast"]',
                 'form [class*="limit"]', 'main [class*="limit"]', 'fieldset [class*="limit"]',
+                '[class*="quota"]', '[class*="rate-limit"]',
                 'form > div', 'fieldset > div', 'main aside', 'snack-bar-container', '.mat-mdc-snack-bar-label'
             ];
             const seen = new Set();
             for (const selector of selectors) {
-                for (const el of document.querySelectorAll(selector)) {
+                for (const el of queryAllDeep(document, selector)) {
                     if (seen.has(el)) continue;
                     seen.add(el);
-                    if (!visible(el) || !noMessageContainer(el) || el.closest?.('[aria-hidden="true"], [inert]')) continue;
+                    if (!visible(el) || !noMessageContainer(el) || hasAncestorMatching(el, '[aria-hidden="true"], [inert]')) continue;
                     if (el.querySelector?.(adapter.messageContainerSelector)) continue;
                     const text = norm(el.innerText || el.textContent || '').replace(/\s+/g, ' ');
                     const testId = String(el.getAttribute?.('data-testid') || '');
@@ -1204,8 +1296,8 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             return { detected: false, text: '' };
         };
 
-        const getUserNodes = () => [...document.querySelectorAll(adapter.userMessageSelectors)];
-        const getAssistantCount = () => document.querySelectorAll(adapter.assistantMessageSelectors).length;
+        const getUserNodes = () => queryAllDeep(document, adapter.userMessageSelectors);
+        const getAssistantCount = () => queryAllDeep(document, adapter.assistantMessageSelectors).length;
 
         const extractUserText = node => {
             if (!node) return '';
@@ -1260,7 +1352,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         }
 
         const modalSelectors = 'dialog[open], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [role="dialog"][data-state="open"]';
-        const modals = [...document.querySelectorAll(modalSelectors)].filter(el => visible(el) && !el.closest?.('[aria-hidden="true"], [inert]'));
+        const modals = queryAllDeep(document, modalSelectors).filter(el => visible(el) && !hasAncestorMatching(el, '[aria-hidden="true"], [inert]'));
         if (modals.length && typeof document.elementFromPoint === 'function') {
             const box = input.getBoundingClientRect();
             const hit = document.elementFromPoint(Math.max(0, Math.min(innerWidth - 1, box.left + box.width / 2)), Math.max(0, Math.min(innerHeight - 1, box.top + box.height / 2)));
@@ -1277,21 +1369,55 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         }
 
         const read = () => ('value' in input ? String(input.value) : String(input.innerText || input.textContent || ''));
+        const dispatchInputEvent = (el, type) => {
+            try {
+                el.dispatchEvent(new InputEvent(type, { bubbles: true, cancelable: type === 'beforeinput', composed: true, inputType: 'insertText', data: message }));
+            } catch {
+                el.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
+            }
+        };
         input.focus();
-        if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
-            const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-            if (!setter) return reply('WRITE_FAILED', 'Unable to write to input element');
-            setter.call(input, message);
-            input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement || input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+            const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement?.prototype : HTMLInputElement?.prototype;
+            const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (setter) setter.call(input, message);
+            else if ('value' in input) input.value = message;
+            else return reply('WRITE_FAILED', 'Unable to write to input element');
+            dispatchInputEvent(input, 'input');
             input.dispatchEvent(new Event('change', { bubbles: true }));
         } else {
-            const range = document.createRange(); range.selectNodeContents(input);
-            const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
-            let inserted = document.execCommand('insertText', false, message);
+            const selectAll = () => {
+                const range = document.createRange(); range.selectNodeContents(input);
+                const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+            };
+            selectAll();
+            let inserted = false;
+            try { inserted = !!document.execCommand?.('insertText', false, message); } catch { inserted = false; }
             if (!inserted || norm(read()) !== norm(message)) {
-                input.textContent = message;
-                input.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: message }));
+                try { selectAll(); dispatchInputEvent(input, 'beforeinput'); } catch { /* ignore */ }
+                inserted = norm(read()) === norm(message);
+            }
+            if (!inserted) {
+                try {
+                    if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
+                        selectAll();
+                        const dt = new DataTransfer();
+                        dt.setData('text/plain', message);
+                        input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt }));
+                        inserted = norm(read()) === norm(message);
+                    }
+                } catch { /* ignore */ }
+            }
+            if (!inserted) {
+                if (input.classList?.contains('ql-editor')) {
+                    input.classList.remove('ql-blank');
+                    const pEl = document.createElement?.('p');
+                    if (pEl) { pEl.textContent = message; input.replaceChildren(pEl); }
+                    else input.textContent = message;
+                } else {
+                    input.textContent = message;
+                }
+                dispatchInputEvent(input, 'input');
                 inserted = norm(read()) === norm(message);
             }
             if (!inserted) return reply('WRITE_FAILED', 'Editor rejected inserted text');
@@ -1301,23 +1427,56 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         if (norm(read()) !== norm(message)) return reply('WRITE_MISMATCH', 'Editor modified text before send');
         if (isGenerating()) return reply('BUSY', 'Assistant started generating before send');
 
-        const activeButton = b => visible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !/stop|עצור/i.test(b.getAttribute('aria-label') || '');
+        const EXCLUDED_BTN_RE = /\b(?:stop|cancel|abort|feedback|report|share|export|copy|attach|upload|mic|microphone|voice|record|menu|settings|close|dismiss|help|expand|collapse|pin|unpin|delete|remove|edit)\b|עצור|משוב/i;
+        const activeButton = b => {
+            if (!visible(b)) return false;
+            if (b.disabled || b.getAttribute?.('aria-disabled') === 'true' || b.getAttribute?.('data-disabled') === 'true') return false;
+            if (/\b(?:disabled|mat-mdc-button-disabled)\b/i.test(b.className || '')) return false;
+            if (getComputedStyle(b)?.pointerEvents === 'none') return false;
+            return !EXCLUDED_BTN_RE.test(label(b));
+        };
+        const getComposerRoots = () => {
+            const roots = [];
+            const seen = new Set();
+            const add = el => { if (el && !seen.has(el)) { seen.add(el); roots.push(el); } };
+            add(input.closest?.('form, fieldset, input-area-v2, [class*="composer" i], [class*="input-area" i], [class*="chat-input" i]'));
+            let cur = parentOf(input);
+            for (let depth = 0; cur && depth < 5; depth++) {
+                const tag = (cur.tagName || '').toUpperCase();
+                if (tag === 'MAIN' || tag === 'BODY' || tag === 'HTML') break;
+                if (cur.querySelector?.(adapter.messageContainerSelector)) break;
+                add(cur);
+                cur = parentOf(cur);
+            }
+            add(document.querySelector('form[data-chatgpt-composer]'));
+            return roots;
+        };
+        const ICON_SEND_RE = /^(?:send|submit|send message|send prompt|submit message|submit prompt|arrow_upward|north|arrow_forward|subdirectory_arrow_left)$/i;
         const findSend = () => {
-            const form = input.closest('form, fieldset, input-area-v2') || document.querySelector('form[data-chatgpt-composer]');
-            for (const root of [form, document]) {
-                if (!root) continue;
+            const localRoots = getComposerRoots();
+            for (const root of localRoots) {
                 for (const selector of adapter.sendSelectors) {
-                    if (selector === 'button[type="submit"]' && root === document) continue;
-                    const btn = [...root.querySelectorAll(selector)].find(activeButton);
+                    const btn = queryAllDeep(root, selector).find(activeButton);
                     if (btn) return btn;
                 }
+            }
+            for (const root of localRoots.slice(0, 4)) {
+                const btn = queryAllDeep(root, 'button').find(b => activeButton(b) && ICON_SEND_RE.test(label(b)));
+                if (btn) return btn;
+            }
+            for (const selector of adapter.sendSelectors) {
+                if (selector === 'button[type="submit"]' || selector.includes('*=')) continue;
+                const btn = queryAllDeep(document, selector).find(activeButton);
+                if (btn) return btn;
             }
             return null;
         };
         let send = findSend();
         const sendDeadline = Date.now() + 4000;
-        while (!send && Date.now() < sendDeadline) { await sleep(250); send = findSend(); }
-        if (!send) return reply('SEND_NOT_FOUND', 'Send button not available');
+        for (let attempt = 0; !send && attempt < 16 && Date.now() < sendDeadline; attempt++) {
+            await sleep(250);
+            send = findSend();
+        }
 
         const originalLocation = location.href;
         const beforeUserNodes = getUserNodes();
@@ -1330,11 +1489,28 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             const live = findComposer() || input;
             return 'value' in live ? String(live.value) : String(live.innerText || live.textContent || '');
         };
+        const pressEnter = () => {
+            input.focus();
+            const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+            if (typeof KeyboardEvent === 'function') {
+                input.dispatchEvent(new KeyboardEvent('keydown', init));
+                input.dispatchEvent(new KeyboardEvent('keypress', init));
+                input.dispatchEvent(new KeyboardEvent('keyup', init));
+            } else {
+                input.dispatchEvent({ type: 'keydown', ...init });
+                input.dispatchEvent({ type: 'keyup', ...init });
+            }
+        };
 
-        send.click();
-        const evidence = { sendClicked: true };
+        const usedButton = !!send;
+        if (send) send.click();
+        else pressEnter();
+
+        const evidence = { sendClicked: usedButton };
         let emptyComposerPolls = 0;
-        for (let i = 0; i < 25; i++) {
+        let enterRetried = !usedButton;
+        const maxPolls = usedButton ? 25 : 10;
+        for (let i = 0; i < maxPolls; i++) {
             await sleep(400);
             const liveDraft = norm(readLive());
             const users = getUserNodes();
@@ -1344,18 +1520,23 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             if (!liveDraft) emptyComposerPolls++; else emptyComposerPolls = 0;
 
             if (users.length > beforeUserMessages && (userMessageMatches(lastUser, wanted) || !liveDraft)) {
-                return reply('SENT', 'Message confirmed in conversation', evidence);
+                return reply('SENT', 'Message confirmed in conversation', { sendClicked: true });
             }
             if (!repeatedSameMessage && userMessageMatches(lastUser, wanted)) {
-                return reply('SENT', 'Last user message matches sent text', evidence);
+                return reply('SENT', 'Last user message matches sent text', { sendClicked: true });
             }
             if (!liveDraft && (generating || assistantsCount > beforeAssistantMessages || location.href !== originalLocation)) {
-                return reply('SENT', 'Composer cleared and assistant responded', evidence);
+                return reply('SENT', 'Composer cleared and assistant responded', { sendClicked: true });
             }
             if (emptyComposerPolls >= 4) {
-                return reply('SENT', 'Composer cleared after clicking Send', evidence);
+                return reply('SENT', 'Composer cleared after submit', { sendClicked: true });
+            }
+            if (!enterRetried && i === 5 && liveDraft === wanted && users.length === beforeUserMessages && assistantsCount === beforeAssistantMessages && !generating && location.href === originalLocation) {
+                enterRetried = true;
+                pressEnter();
             }
         }
+        if (!usedButton) return reply('SEND_NOT_FOUND', 'Send button not available and Enter did not submit');
         return reply('SEND_NOT_ACCEPTED', 'Clicked Send but UI did not confirm delivery', evidence);
     })();
 }
