@@ -205,15 +205,32 @@ main > .section { animation: cardRise 0.32s var(--ease-out) 0.07s both; }
 
 /* ── Feedback & Banners ─────────────────────────────────── */
 .feedback {
-  padding: 8px 10px;
-  border-radius: 8px;
+  position: fixed;
+  bottom: 10px;
+  left: 14px;
+  right: 14px;
+  z-index: 50;
+  padding: 8px 11px;
+  border-radius: 9px;
   font-size: 12px;
+  font-weight: 600;
   background: #ece8ff;
-  color: #36227a;
-  animation: slideDownFade 0.22s var(--ease-out);
+  border: 1px solid #d2c8fa;
+  color: #2f1d6e;
+  box-shadow: 0 8px 20px rgba(22, 29, 47, 0.16);
+  pointer-events: none;
+  animation: rowSlideIn 0.22s var(--ease-out);
 }
-.feedback.error { background: #ffecef; color: #9c1f35; }
+.feedback.error {
+  background: #ffecef;
+  border-color: #f3bcc6;
+  color: #9c1f35;
+}
 .feedback[hidden] { display: none; }
+
+.row-enter {
+  animation: rowSlideIn 0.2s var(--ease-out) both;
+}
 
 .perm-banner {
   display: flex;
@@ -605,7 +622,6 @@ main > .section { animation: cardRise 0.32s var(--ease-out) 0.07s both; }
   border: 1px solid #e7eaf3;
   border-radius: 8px;
   background: #fafbfe;
-  animation: rowSlideIn 0.2s var(--ease-out) both;
   transition: border-color 0.18s ease, background-color 0.18s ease, transform 0.18s var(--ease-out);
 }
 .tab-row:hover {
@@ -758,7 +774,6 @@ main > .section { animation: cardRise 0.32s var(--ease-out) 0.07s both; }
   border-radius: 7px;
   background: #f8f9fc;
   border: 1px solid #eaedf5;
-  animation: rowSlideIn 0.2s var(--ease-out) both;
   transition: background-color 0.16s ease, border-color 0.16s ease;
 }
 .log-item:hover {
@@ -837,7 +852,6 @@ main > .section { animation: cardRise 0.32s var(--ease-out) 0.07s both; }
   border: 1px solid #e6e9f3;
   border-radius: 8px;
   background: #fafbfe;
-  animation: rowSlideIn 0.2s var(--ease-out) both;
   transition: border-color 0.18s ease, background-color 0.18s ease, transform 0.18s var(--ease-out);
 }
 .queue-item:hover {

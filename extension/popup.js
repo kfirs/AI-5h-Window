@@ -25,12 +25,31 @@ let windowId = null;
 let activePlatform = 'chatgpt';
 let busy = false;
 let refreshTimer = null;
+let feedbackTimer = null;
+let suppressStorageUntil = 0;
+let lastQueueSelectSig = '';
+let lastQueueListSig = '';
+let lastLogsSig = '';
+let knownQueueIds = new Set();
+let knownLogKeys = new Set();
+
+function resetRenderCaches() {
+    lastQueueSelectSig = '';
+    lastQueueListSig = '';
+    lastLogsSig = '';
+    knownQueueIds = new Set();
+    knownLogKeys = new Set();
+}
 
 function showFeedback(text, isError = false) {
     const el = $('feedback');
+    clearTimeout(feedbackTimer);
     el.hidden = !text;
     el.textContent = text;
     el.className = `feedback${isError ? ' error' : ''}`;
+    if (text && !isError) {
+        feedbackTimer = setTimeout(() => { el.hidden = true; }, 3200);
+    }
 }
 
 function formatTime(ts) {
@@ -170,32 +189,45 @@ function renderQueue() {
     const allTabs = state.allTabs || [];
     const queue = state.messageQueue || [];
     const select = $('queueTarget');
-    const prevValue = select.value;
+    const platformName = getPlatform(activePlatform).name;
+    const selectSig = `${platformName}|${allTabs.map(t => `${t.id}:${t.windowNumber}:${t.isCurrentWindow}:${t.title}`).join('|')}`;
+    if (selectSig !== lastQueueSelectSig) {
+        lastQueueSelectSig = selectSig;
+        const prevValue = select.value;
+        select.replaceChildren();
+        for (const tab of allTabs) {
+            const opt = document.createElement('option');
+            opt.value = String(tab.id);
+            opt.textContent = tab.isCurrentWindow ? tab.title : `Win ${tab.windowNumber} · ${tab.title}`;
+            select.append(opt);
+        }
+        const newChatOpt = document.createElement('option');
+        newChatOpt.value = 'new_chat';
+        newChatOpt.textContent = `+ New ${platformName} chat`;
+        select.append(newChatOpt);
 
-    select.replaceChildren();
-    for (const tab of allTabs) {
-        const opt = document.createElement('option');
-        opt.value = String(tab.id);
-        opt.textContent = tab.isCurrentWindow ? tab.title : `Win ${tab.windowNumber} · ${tab.title}`;
-        select.append(opt);
-    }
-    const newChatOpt = document.createElement('option');
-    newChatOpt.value = 'new_chat';
-    newChatOpt.textContent = `+ New ${getPlatform(activePlatform).name} chat`;
-    select.append(newChatOpt);
-
-    if ([...select.options].some(o => o.value === prevValue)) {
-        select.value = prevValue;
+        if ([...select.options].some(o => o.value === prevValue)) {
+            select.value = prevValue;
+        }
     }
 
     $('queueCount').textContent = `(${queue.length})`;
     $('clearQueueBtn').hidden = queue.length === 0;
 
     const tabLookup = new Map(allTabs.map(t => [t.id, t]));
+    const listSig = `${busy}|${queue.map(item => {
+        const liveTab = item.targetTabId !== null ? tabLookup.get(item.targetTabId) : null;
+        return `${item.id}:${item.status}:${item.targetTabId}:${liveTab?.title || item.targetTitle}:${item.text}`;
+    }).join('|')}`;
+    if (listSig === lastQueueListSig) return;
+    const hadPrevious = lastQueueListSig !== '';
+    lastQueueListSig = listSig;
+
     const list = $('queueList');
     list.replaceChildren();
 
     if (!queue.length) {
+        knownQueueIds = new Set();
         const empty = document.createElement('div');
         empty.className = 'empty';
         empty.textContent = 'No queued messages yet.';
@@ -203,9 +235,11 @@ function renderQueue() {
         return;
     }
 
+    const nextIds = new Set();
     queue.forEach((item, index) => {
+        nextIds.add(item.id);
         const row = document.createElement('div');
-        row.className = 'queue-item';
+        row.className = `queue-item${hadPrevious && !knownQueueIds.has(item.id) ? ' row-enter' : ''}`;
 
         const body = document.createElement('div');
         body.className = 'queue-item-body';
@@ -272,6 +306,49 @@ function renderQueue() {
         row.append(body, actions);
         list.append(row);
     });
+    knownQueueIds = nextIds;
+}
+
+function syncTabRow(row, tab, isPaused, isPing) {
+    const displayTitle = tab.isCurrentWindow === false ? `Win ${tab.windowNumber} · ${tab.title}` : tab.title;
+    const titleEl = row.querySelector('.tab-title');
+    if (titleEl && titleEl.textContent !== displayTitle) {
+        titleEl.textContent = displayTitle;
+        titleEl.title = displayTitle;
+    }
+
+    const info = row.querySelector('.tab-info');
+    const pillKey = `${isPaused ? '1' : '0'}${isPing ? '1' : '0'}`;
+    if (info && info.dataset.pills !== pillKey) {
+        info.dataset.pills = pillKey;
+        const oldPills = info.querySelector('.pills');
+        if (oldPills) oldPills.remove();
+        if (isPaused || isPing) {
+            const pills = document.createElement('div');
+            pills.className = 'pills';
+            if (isPaused) {
+                const p = document.createElement('span');
+                p.className = 'pill paused';
+                p.textContent = 'Paused (rate limit)';
+                pills.append(p);
+            }
+            if (isPing) {
+                const p = document.createElement('span');
+                p.className = 'pill ping';
+                p.textContent = 'Ping tab';
+                pills.append(p);
+            }
+            info.append(pills);
+        }
+    }
+
+    const btn = row.querySelector('.tab-btn');
+    if (btn) {
+        btn.className = `tab-btn${isPing ? ' active' : ''}`;
+        btn.textContent = isPing ? 'Ping ✓' : 'Set Ping';
+        btn.dataset.isPing = isPing ? '1' : '0';
+        btn.dataset.tabTitle = tab.title || '';
+    }
 }
 
 function renderTabs() {
@@ -282,57 +359,56 @@ function renderTabs() {
 
     $('tabCount').textContent = `(${tabs.length})`;
     const list = $('tabList');
-    list.replaceChildren();
 
     if (!tabs.length) {
-        const empty = document.createElement('div');
-        empty.className = 'empty';
-        empty.textContent = `No ${meta.name} tabs open.`;
-        list.append(empty);
+        if (!list.querySelector('.empty') || list.dataset.platform !== activePlatform) {
+            list.dataset.platform = activePlatform;
+            list.replaceChildren();
+            const empty = document.createElement('div');
+            empty.className = 'empty';
+            empty.textContent = `No ${meta.name} tabs open.`;
+            list.append(empty);
+        }
     } else {
-        for (const tab of tabs) {
-            const row = document.createElement('div');
-            row.className = 'tab-row';
+        const existingRows = [...list.querySelectorAll('.tab-row')];
+        const sameIds =
+            list.dataset.platform === activePlatform &&
+            existingRows.length === tabs.length &&
+            existingRows.every((row, i) => Number(row.dataset.tabId) === tabs[i].id);
 
-            const info = document.createElement('div');
-            info.className = 'tab-info';
-            const title = document.createElement('div');
-            title.className = 'tab-title';
-            const displayTitle = tab.isCurrentWindow === false ? `Win ${tab.windowNumber} · ${tab.title}` : tab.title;
-            title.textContent = displayTitle;
-            title.title = displayTitle;
-            info.append(title);
+        if (sameIds) {
+            tabs.forEach((tab, i) => syncTabRow(existingRows[i], tab, pausedIds.has(tab.id), pingTabId === tab.id));
+        } else {
+            list.dataset.platform = activePlatform;
+            list.replaceChildren();
+            for (const tab of tabs) {
+                const row = document.createElement('div');
+                row.className = 'tab-row';
+                row.dataset.tabId = String(tab.id);
 
-            const isPaused = pausedIds.has(tab.id);
-            const isPing = pingTabId === tab.id;
-            if (isPaused || isPing) {
-                const pills = document.createElement('div');
-                pills.className = 'pills';
-                if (isPaused) {
-                    const p = document.createElement('span');
-                    p.className = 'pill paused';
-                    p.textContent = 'Paused (rate limit)';
-                    pills.append(p);
-                }
-                if (isPing) {
-                    const p = document.createElement('span');
-                    p.className = 'pill ping';
-                    p.textContent = 'Ping tab';
-                    pills.append(p);
-                }
-                info.append(pills);
+                const info = document.createElement('div');
+                info.className = 'tab-info';
+                const title = document.createElement('div');
+                title.className = 'tab-title';
+                info.append(title);
+
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'tab-btn';
+                btn.addEventListener('click', () => {
+                    const currentlyPing = btn.dataset.isPing === '1';
+                    const titleLabel = btn.dataset.tabTitle || tab.title;
+                    runAction(
+                        () => call('SET_PING_TAB', { tabId: currentlyPing ? null : tab.id }),
+                        currentlyPing ? 'Cleared dedicated ping tab.' : `Set "${titleLabel}" as ping tab.`,
+                        { lockButtons: false }
+                    );
+                });
+
+                row.append(info, btn);
+                syncTabRow(row, tab, pausedIds.has(tab.id), pingTabId === tab.id);
+                list.append(row);
             }
-
-            const btn = document.createElement('button');
-            btn.className = `tab-btn${isPing ? ' active' : ''}`;
-            btn.textContent = isPing ? 'Ping ✓' : 'Set Ping';
-            btn.addEventListener('click', () => runAction(
-                () => call('SET_PING_TAB', { tabId: isPing ? null : tab.id }),
-                isPing ? 'Cleared dedicated ping tab.' : `Set "${tab.title}" as ping tab.`
-            ));
-
-            row.append(info, btn);
-            list.append(row);
         }
     }
 
@@ -343,19 +419,29 @@ function renderTabs() {
 }
 
 function renderLogs(logs) {
+    const list = Array.isArray(logs) ? logs.slice(0, 20) : [];
+    const sig = `${activePlatform}|${list.map(e => `${e.timestamp}:${e.code}:${e.detail || ''}`).join('|')}`;
+    if (sig === lastLogsSig) return;
+    const hadPrevious = lastLogsSig !== '';
+    lastLogsSig = sig;
+
     const root = $('logList');
     root.replaceChildren();
-    if (!logs || !logs.length) {
+    if (!list.length) {
+        knownLogKeys = new Set();
         const empty = document.createElement('div');
         empty.className = 'empty';
         empty.textContent = 'No activity yet';
         root.append(empty);
         return;
     }
-    for (const entry of logs.slice(0, 20)) {
+    const nextKeys = new Set();
+    for (const entry of list) {
+        const key = `${entry.timestamp}:${entry.code}:${entry.detail || ''}`;
+        nextKeys.add(key);
         const [title, cls] = LOG_META[entry.code] || [entry.code, 'info'];
         const item = document.createElement('div');
-        item.className = 'log-item';
+        item.className = `log-item${hadPrevious && !knownLogKeys.has(key) ? ' row-enter' : ''}`;
         const top = document.createElement('div');
         top.className = `log-top ${cls}`;
         const label = document.createElement('span');
@@ -370,6 +456,7 @@ function renderLogs(logs) {
         item.append(top, detail);
         root.append(item);
     }
+    knownLogKeys = nextKeys;
 }
 
 function render(nextState, syncForm = false) {
@@ -416,6 +503,7 @@ async function checkHostPermissions() {
 }
 
 async function refresh(syncForm = false) {
+    clearTimeout(refreshTimer);
     const data = await call('GET_STATUS', { windowId, includeLogs: true });
     render(data, syncForm);
     await checkHostPermissions();
@@ -424,6 +512,7 @@ async function refresh(syncForm = false) {
 async function switchPlatform(nextPlatform) {
     if (!(nextPlatform in PLATFORMS) || nextPlatform === activePlatform) return;
     activePlatform = nextPlatform;
+    resetRenderCaches();
     showFeedback('');
     const panel = $('mainPanel');
     if (panel) {
@@ -431,14 +520,18 @@ async function switchPlatform(nextPlatform) {
         void panel.offsetWidth;
         panel.classList.add('panel-swap');
     }
+    suppressStorageUntil = Date.now() + 600;
     await call('SET_ACTIVE_PLATFORM');
     await refresh(true);
 }
 
-async function runAction(fn, message) {
+async function runAction(fn, message, { lockButtons = true } = {}) {
     if (busy) return;
     busy = true;
-    for (const id of ['startBtn', 'stopBtn', 'runNowBtn', 'scanBtn', 'syncBtn', 'saveBtn', 'addQueueBtn']) $(id).disabled = true;
+    suppressStorageUntil = Date.now() + 1000;
+    if (lockButtons) {
+        for (const id of ['startBtn', 'stopBtn', 'runNowBtn', 'scanBtn', 'syncBtn', 'saveBtn', 'addQueueBtn']) $(id).disabled = true;
+    }
     showFeedback('');
     try {
         const result = await fn();
@@ -448,6 +541,7 @@ async function runAction(fn, message) {
         showFeedback(error.message, true);
     } finally {
         busy = false;
+        suppressStorageUntil = Date.now() + 600;
         await refresh(false);
     }
 }
@@ -600,6 +694,7 @@ $('grantPermBtn').addEventListener('click', async () => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
+    if (busy || Date.now() < suppressStorageUntil) return;
     if (changes.platformMonitors || changes.platformQueues || changes[`logIndex:${activePlatform}`]) {
         clearTimeout(refreshTimer);
         refreshTimer = setTimeout(() => refresh(false).catch(console.error), 250);
