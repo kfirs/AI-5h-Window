@@ -70,11 +70,27 @@ function readSettingsForm() {
     };
 }
 
+const AVATAR_RING_CIRCUMFERENCE = 2 * Math.PI * 30;
+let avatarHappyTimer = null;
+
+function triggerAvatarHappy() {
+    const el = $('avatarWrap');
+    if (!el) return;
+    el.classList.remove('happy');
+    void el.offsetWidth;
+    el.classList.add('happy');
+    clearTimeout(avatarHappyTimer);
+    avatarHappyTimer = setTimeout(() => el.classList.remove('happy'), 700);
+}
+
 function renderPlatformTabs() {
     const summaries = state?.platformSummaries || {};
-    for (const btn of document.querySelectorAll('.platform-tab')) {
+    const tabs = [...document.querySelectorAll('.platform-tab')];
+    let activeIdx = 0;
+    tabs.forEach((btn, idx) => {
         const p = btn.dataset.platform;
         const selected = p === activePlatform;
+        if (selected) activeIdx = idx;
         btn.classList.toggle('active', selected);
         btn.setAttribute('aria-selected', String(selected));
         const dot = btn.querySelector('.p-dot');
@@ -82,6 +98,10 @@ function renderPlatformTabs() {
             const s = summaries[p] || {};
             dot.className = `p-dot${s.active ? ' busy' : s.running ? ' on' : ''}`;
         }
+    });
+    const glider = $('tabGlider');
+    if (glider) {
+        glider.style.transform = `translateX(calc(${activeIdx * 100}% + ${activeIdx * 6}px))`;
     }
     const meta = getPlatform(activePlatform);
     $('platformNote').textContent = meta.subtitle;
@@ -105,6 +125,33 @@ function renderTimer() {
 
     $('dueTime').textContent =
         view.kind === 'countdown' ? `Resets at ${formatTime(view.dueAt)}` : view.note;
+
+    const avatar = $('avatarWrap');
+    const ring = $('avatarRing');
+    if (avatar && ring) {
+        const mood =
+            view.kind === 'active' ? 'checking' :
+            view.kind === 'due' ? 'alert' :
+            view.kind === 'countdown' ? (pausedCount > 0 ? 'alert' : 'running') :
+            'sleeping';
+        avatar.dataset.mood = mood;
+        if (view.kind === 'countdown') {
+            const windowMs = Math.max(60_000, (state.settings?.windowMinutes || 300) * 60_000);
+            const remaining = Math.max(0, view.dueAt - now);
+            const fraction = Math.max(0.03, Math.min(1, remaining / windowMs));
+            ring.style.strokeDasharray = `${AVATAR_RING_CIRCUMFERENCE.toFixed(1)}`;
+            ring.style.strokeDashoffset = `${(AVATAR_RING_CIRCUMFERENCE * (1 - fraction)).toFixed(1)}`;
+        } else if (view.kind === 'due') {
+            ring.style.strokeDasharray = `${AVATAR_RING_CIRCUMFERENCE.toFixed(1)}`;
+            ring.style.strokeDashoffset = '0';
+        } else if (view.kind === 'active') {
+            ring.style.strokeDasharray = '';
+            ring.style.strokeDashoffset = '';
+        } else {
+            ring.style.strokeDasharray = `${AVATAR_RING_CIRCUMFERENCE.toFixed(1)}`;
+            ring.style.strokeDashoffset = `${AVATAR_RING_CIRCUMFERENCE.toFixed(1)}`;
+        }
+    }
 
     const actionEl = $('nextAction');
     actionEl.className = `hero-action${queuedCount > 0 || pausedCount > 0 ? ' paused' : ''}`;
@@ -330,7 +377,10 @@ function render(nextState, syncForm = false) {
     const running = state.monitor.running;
     const active = (state.monitor.cycle && ['running', 'retrying', 'verifying'].includes(state.monitor.cycle.status)) || state.monitor.queueDraining;
 
-    $('stateBadge').textContent = state.monitor.queueDraining ? 'Draining' : active ? 'Checking' : running ? 'Running' : 'Stopped';
+    const badgeLabel = state.monitor.queueDraining ? 'Draining' : active ? 'Checking' : running ? 'Running' : 'Stopped';
+    const badgeTextEl = $('stateBadgeText');
+    if (badgeTextEl) badgeTextEl.textContent = badgeLabel;
+    else $('stateBadge').textContent = badgeLabel;
     $('stateBadge').className = `badge ${running || active ? 'on' : 'off'}`;
     $('startBtn').disabled = busy || running;
     $('stopBtn').disabled = busy || (!running && !active);
@@ -375,6 +425,12 @@ async function switchPlatform(nextPlatform) {
     if (!(nextPlatform in PLATFORMS) || nextPlatform === activePlatform) return;
     activePlatform = nextPlatform;
     showFeedback('');
+    const panel = $('mainPanel');
+    if (panel) {
+        panel.classList.remove('panel-swap');
+        void panel.offsetWidth;
+        panel.classList.add('panel-swap');
+    }
     await call('SET_ACTIVE_PLATFORM');
     await refresh(true);
 }
@@ -402,6 +458,10 @@ for (const btn of document.querySelectorAll('.platform-tab')) {
     });
 }
 
+$('avatarWrap')?.addEventListener('click', () => {
+    triggerAvatarHappy();
+});
+
 async function submitQueuedMessage() {
     const text = $('queueInput').value.trim();
     if (!text) return showFeedback('Type a message to add to the queue.', true);
@@ -427,7 +487,11 @@ $('clearQueueBtn').addEventListener('click', () => runAction(
 ));
 
 $('startBtn').addEventListener('click', () => runAction(
-    () => call('START', { settings: readSettingsForm() }),
+    async () => {
+        const res = await call('START', { settings: readSettingsForm() });
+        triggerAvatarHappy();
+        return res;
+    },
     `${getPlatform(activePlatform).name} 5-hour timer started.`
 ));
 
@@ -439,6 +503,7 @@ $('stopBtn').addEventListener('click', () => runAction(
 $('runNowBtn').addEventListener('click', () => runAction(
     () => call('RUN_NOW'),
     res => {
+        if (res?.sentCount) triggerAvatarHappy();
         if (res?.action === 'queued' && res.sentCount) {
             return res.remainingQueue
                 ? `Sent ${res.queueSent} queued message(s); ${res.remainingQueue} more will send as replies finish.`
