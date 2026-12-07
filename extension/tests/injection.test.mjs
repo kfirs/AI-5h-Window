@@ -209,17 +209,24 @@ test('ChatGPT adapter ignores limit text inside conversation turns and confirms 
     turn.append(new FakeEl('div', { role: 'alert' }, '5-hour limit reached - resets 4:30 PM'));
     const form = main.append(new FakeEl('form', { 'data-chatgpt-composer': 'true' }));
     const editor = form.append(new FakeEl('div', { id: 'prompt-textarea', contenteditable: 'true' }));
-    const sendBtn = form.append(new FakeEl('button', { 'data-testid': 'send-button' }));
+    const sendBtn = form.append(new FakeEl('button', {
+        'data-testid': 'send-button',
+        'aria-label': 'Send prompt',
+        class: 'composer-submit-btn disabled:bg-[#D7D7D7] disabled:text-[#f4f4f4] disabled:pointer-events-none'
+    }));
 
     const scan = await runInjected(root, '', 'rate_limit_check', 'chatgpt', 'https://chatgpt.com/c/1');
     assert.equal(scan.code, 'NOT_RATE_LIMITED');
 
+    let sendClicks = 0;
     sendBtn.addEventListener('click', () => {
+        sendClicks++;
         editor.textContent = '';
         editor.innerText = '';
     });
     const sent = await runInjected(root, 'hi', 'ping', 'chatgpt', 'https://chatgpt.com/c/1');
     assert.equal(sent.code, 'SENT');
+    assert.equal(sendClicks, 1);
 });
 
 test('Gemini / Antigravity adapter ignores "Send feedback", detects quota banners, and supports Enter fallback', async () => {

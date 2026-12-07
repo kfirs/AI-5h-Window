@@ -1431,7 +1431,8 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         const activeButton = b => {
             if (!visible(b)) return false;
             if (b.disabled || b.getAttribute?.('aria-disabled') === 'true' || b.getAttribute?.('data-disabled') === 'true') return false;
-            if (/\b(?:disabled|mat-mdc-button-disabled)\b/i.test(b.className || '')) return false;
+            const classes = typeof b.className === 'string' ? b.className.trim().split(/\s+/) : [];
+            if (classes.includes('disabled') || classes.includes('is-disabled') || classes.includes('mat-mdc-button-disabled')) return false;
             if (getComputedStyle(b)?.pointerEvents === 'none') return false;
             return !EXCLUDED_BTN_RE.test(label(b));
         };
