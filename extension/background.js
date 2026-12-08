@@ -418,20 +418,34 @@ async function performTab(tab, message, mode, platformId) {
     const meta = getPlatform(p);
     const canWake = ['proceed', 'queued', 'ping'].includes(mode);
     let targetTab = tab;
-    if (canWake && targetTab.discarded && typeof chrome.tabs.reload === 'function') {
+    if (canWake && (targetTab.discarded || targetTab.frozen) && typeof chrome.tabs.reload === 'function') {
         try {
             await chrome.tabs.reload(targetTab.id);
             const woke = await waitTabReady(targetTab.id, p, 10_000);
             if (woke) targetTab = woke;
         } catch { /* proceed to executeScript */ }
     }
-    const exec = async () => {
+    const exec = async (targetOverride = null) => {
         const injected = await chrome.scripting.executeScript({
-            target: { tabId: targetTab.id },
+            target: targetOverride || { tabId: targetTab.id },
             func: actOnPlatformTab,
             args: tabInjectionArgs(message, mode, p)
         });
-        return { tabId: targetTab.id, title: targetTab.title || meta.name, url: targetTab.url, ...(injected?.[0]?.result || { code: 'ERROR', detail: 'No response from tab' }) };
+        const topResult = injected?.[0]?.result || { code: 'ERROR', detail: 'No response from tab' };
+        if (!targetOverride && canWake && topResult.code === 'NO_COMPOSER' && topResult.iframeCount > 0) {
+            try {
+                const probes = await chrome.scripting.executeScript({
+                    target: { tabId: targetTab.id, allFrames: true },
+                    func: actOnPlatformTab,
+                    args: tabInjectionArgs('', 'rate_limit_check', p)
+                });
+                const frameMatch = (probes || []).find(entry => entry && entry.frameId > 0 && entry.result?.hasComposer);
+                if (frameMatch) {
+                    return exec({ tabId: targetTab.id, frameIds: [frameMatch.frameId] });
+                }
+            } catch { /* keep topResult with debug details */ }
+        }
+        return { tabId: targetTab.id, title: targetTab.title || meta.name, url: targetTab.url, ...topResult };
     };
     try {
         return await exec();
@@ -712,10 +726,10 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
                     }
                     updatedItems.set(item.id, { ...item, tries, reloadedOnce });
                     needsResetRetry = true;
-                    await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'WAITING', detail: `Tab still locked (${res.code}); retrying queued message in 30s.` });
+                    await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, debug: res.debug, code: 'WAITING', detail: `Tab still locked (${res.code}, try ${tries}/${MAX_RETRIES}); retrying queued message in 30s.` });
                 } else {
                     removedIds.add(item.id);
-                    await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_BLOCKED', detail: `Queued message failed after ${tries} tries (${res.code}): "${preview(item.text)}"` });
+                    await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, debug: res.debug, code: 'QUEUED_BLOCKED', detail: `Queued message failed after ${tries} tries (${res.code}): "${preview(item.text)}"` });
                 }
             }
         } else {
@@ -723,10 +737,10 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
             if (tries < MAX_RETRIES) {
                 updatedItems.set(item.id, { ...item, tries });
                 needsResetRetry = true;
-                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'WAITING', detail: `Queued message not ready (${res.code}); retrying in 30s.` });
+                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, debug: res.debug, code: 'WAITING', detail: `Queued message not ready (${res.code}, try ${tries}/${MAX_RETRIES}); retrying in 30s.` });
             } else {
                 removedIds.add(item.id);
-                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_BLOCKED', detail: `Queued message failed (${res.code}): "${preview(item.text)}"` });
+                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, debug: res.debug, code: 'QUEUED_BLOCKED', detail: `Queued message failed (${res.code}): "${preview(item.text)}"` });
             }
         }
     }
@@ -940,10 +954,10 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
                 } catch { /* continue retry */ }
             }
             await scheduleRetry('retrying', 'proceed', tab.id, tries, `${res.code}: retrying "${proceedMessage}" in 30s`, { reloadedOnce });
-            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code: 'WAITING', detail: `Paused tab still locked (${res.code}); retrying "${proceedMessage}" in 30s.` });
+            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, url: tab.url, debug: res.debug, code: 'WAITING', detail: `Paused tab still locked (${res.code}, try ${tries}/${MAX_RETRIES}); retrying "${proceedMessage}" in 30s.` });
             return { action: 'proceed', status: 'retrying', tabId: tab.id, code: res.code };
         }
-        await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code: 'BLOCKED', detail: `Failed to send "${proceedMessage}" after ${tries} tries (${res.code}): ${res.detail}` });
+        await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, url: tab.url, debug: res.debug, code: 'BLOCKED', detail: `Failed to send "${proceedMessage}" after ${tries} tries (${res.code}): ${res.detail}` });
         await completeCycle('blocked', `Failed: ${res.code}`);
         return { action: 'proceed', status: 'blocked', code: res.code };
     }
@@ -960,6 +974,8 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
     }
     if (!pingTab) {
         const healthyScan =
+            scans.find(({ tab, res }) => !tab.discarded && res.code === 'NOT_RATE_LIMITED' && !res.composerDisabled) ||
+            scans.find(({ res }) => res.code === 'NOT_RATE_LIMITED' && !res.composerDisabled) ||
             scans.find(({ tab, res }) => !tab.discarded && res.code === 'NOT_RATE_LIMITED') ||
             scans.find(({ res }) => res.code === 'NOT_RATE_LIMITED') ||
             scans.find(({ tab, res }) => !tab.discarded && !['BUSY', 'ERROR', 'PERMISSION_REQUIRED', 'TIMEOUT'].includes(res.code));
@@ -974,24 +990,33 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
 
     const pingRes = await performTab(pingTab, pingMessage, 'ping', p);
     if (pingRes.code === 'SENT') {
-        await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, code: 'PING_SENT', detail: `No paused chats — sent "${pingMessage}" to start the next 5-hour window.` });
+        await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, code: 'PING_SENT', detail: `No paused chats — sent "${pingMessage}" to start the next 5-hour window.` });
         await completeCycle('ping', `Sent "${pingMessage}"`, [], { targetTabId: pingTab.id });
         return { action: 'ping', sentCount: 1, tabIds: [pingTab.id] };
     }
     if (pingRes.sendClicked || pingRes.code === 'SEND_NOT_ACCEPTED') {
         const tries = (existing?.tries || 0) + 1;
         await scheduleRetry('verifying', 'ping', pingTab.id, tries, `Verifying "${pingMessage}"...`, { expectedMessage: pingMessage });
-        await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, code: 'WAITING', detail: `Clicked Send for "${pingMessage}"; verifying delivery in 30s.` });
+        await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, debug: pingRes.debug, code: 'WAITING', detail: `Clicked Send for "${pingMessage}"; verifying delivery in 30s.` });
         return { action: 'ping', status: 'verifying', tabId: pingTab.id };
     }
     const retryable = ['NO_COMPOSER', 'DISABLED', 'SEND_NOT_FOUND', 'WRITE_FAILED', 'WRITE_MISMATCH', 'MODAL', 'BUSY', 'ERROR', 'RATE_LIMITED'];
     const tries = (existing?.tries || 0) + 1;
     if (retryable.includes(pingRes.code) && tries < MAX_RETRIES) {
-        await scheduleRetry('retrying', 'ping', pingTab.id, tries, `${pingRes.code}: retrying "${pingMessage}" in 30s`);
-        await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, code: 'WAITING', detail: `Ping tab not ready (${pingRes.code}); retrying in 30s.` });
+        let reloadedOnce = !!existing?.reloadedOnce;
+        if (['NO_COMPOSER', 'DISABLED', 'RATE_LIMITED'].includes(pingRes.code) && tries === 2 && !reloadedOnce && typeof chrome.tabs.reload === 'function') {
+            try {
+                await chrome.tabs.reload(pingTab.id);
+                reloadedOnce = true;
+                await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, code: 'RELOADED', detail: `Reloaded ping tab once after ${pingRes.code} to recover composer.` });
+            } catch { /* continue retry */ }
+        }
+        await scheduleRetry('retrying', 'ping', pingTab.id, tries, `${pingRes.code}: retrying "${pingMessage}" in 30s`, { reloadedOnce });
+        await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, debug: pingRes.debug, code: 'WAITING', detail: `Ping tab not ready (${pingRes.code}, try ${tries}/${MAX_RETRIES}); retrying in 30s.` });
         return { action: 'ping', status: 'retrying', tabId: pingTab.id, code: pingRes.code };
     }
-    await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, code: 'BLOCKED', detail: `Failed to send "${pingMessage}" (${pingRes.code}): ${pingRes.detail}` });
+    console.warn(`[AI 5h Window:${p}] Ping failed on tab ${pingTab.id} (${pingTab.url}):`, pingRes.code, pingRes.detail, pingRes.debug || '');
+    await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, debug: pingRes.debug, code: 'BLOCKED', detail: `Failed to send "${pingMessage}" (${pingRes.code}): ${pingRes.detail}` });
     await completeCycle('blocked', `Failed: ${pingRes.code}`);
     return { action: 'ping', status: 'blocked', code: pingRes.code };
 }
@@ -1057,12 +1082,14 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
 
         let cachedDocRoots = null;
         let cachedDocRootsAt = 0;
+        let lastFrameStats = { shadows: 0, iframes: 0, xOriginIframes: 0 };
         const getSearchRoots = root => {
             const now = Date.now();
             if (root === document && cachedDocRoots && now - cachedDocRootsAt < 300) return cachedDocRoots;
             const roots = [];
             const queue = [root];
             const seen = new Set();
+            let shadows = 0, iframes = 0, xOriginIframes = 0;
             while (queue.length) {
                 const cur = queue.shift();
                 if (!cur || seen.has(cur)) continue;
@@ -1070,11 +1097,26 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                 roots.push(cur);
                 if (cur.querySelectorAll) {
                     for (const el of cur.querySelectorAll('*')) {
-                        if (el.shadowRoot && !seen.has(el.shadowRoot)) queue.push(el.shadowRoot);
+                        if (el.shadowRoot && !seen.has(el.shadowRoot)) {
+                            shadows++;
+                            queue.push(el.shadowRoot);
+                        }
+                        if (el.tagName === 'IFRAME') {
+                            iframes++;
+                            try {
+                                if (el.contentDocument && !seen.has(el.contentDocument)) queue.push(el.contentDocument);
+                            } catch {
+                                xOriginIframes++;
+                            }
+                        }
                     }
                 }
             }
-            if (root === document) { cachedDocRoots = roots; cachedDocRootsAt = now; }
+            if (root === document) {
+                cachedDocRoots = roots;
+                cachedDocRootsAt = now;
+                lastFrameStats = { shadows, iframes, xOriginIframes };
+            }
             return roots;
         };
         const queryAllDeep = (root, selector) => {
@@ -1103,7 +1145,8 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         const ADAPTERS = {
             chatgpt: {
                 inputSelectors: [
-                    '#prompt-textarea[contenteditable="true"]', '#prompt-textarea[role="textbox"]',
+                    '#prompt-textarea[contenteditable="true"]', '#prompt-textarea[contenteditable="plaintext-only"]',
+                    '#prompt-textarea[role="textbox"]',
                     '[data-testid="prompt-textarea"][contenteditable="true"]',
                     'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"]',
                     'form[data-chatgpt-composer] .ProseMirror[contenteditable="true"]',
@@ -1111,10 +1154,12 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                     '[data-composer-markdown][contenteditable="true"]',
                     'form [role="textbox"][contenteditable="true"]',
                     'form [contenteditable="true"][data-placeholder]',
+                    'form [contenteditable="plaintext-only"]',
                     'form textarea', 'textarea[data-testid="prompt-textarea"]',
                     'main [role="textbox"][contenteditable="true"]',
                     'main textarea[placeholder]', '#prompt-textarea', '[data-testid="prompt-textarea"]',
-                    'form [contenteditable="true"][role="textbox"]', 'form [contenteditable="true"].ProseMirror'
+                    'form [contenteditable="true"][role="textbox"]', 'form [contenteditable="true"].ProseMirror',
+                    '[contenteditable="plaintext-only"]'
                 ],
                 sendSelectors: [
                     'button[data-testid="send-button"]', 'button[data-testid="composer-submit-button"]',
@@ -1221,8 +1266,10 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             const role = (el.getAttribute?.('role') || '').toLowerCase();
             const type = (el.getAttribute?.('type') || '').toLowerCase();
             if (role === 'searchbox' || type === 'search') return true;
-            const hint = `${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('placeholder') || ''} ${el.getAttribute?.('data-placeholder') || ''} ${el.getAttribute?.('name') || ''}`;
-            return /\b(?:search|filter|find)\b/i.test(hint);
+            const hint = norm(`${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('placeholder') || ''} ${el.getAttribute?.('data-placeholder') || ''} ${el.getAttribute?.('name') || ''}`);
+            if (!hint) return false;
+            if (/\b(?:ask|prompt|message|chat|reply|follow[- ]?up|type here)\b/i.test(hint)) return false;
+            return /^(?:search|filter|find)\b/i.test(hint);
         };
         const isEditable = el => {
             const tag = (el.tagName || '').toUpperCase();
@@ -1237,16 +1284,60 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         ]);
         const findComposer = () => {
             for (const selector of adapter.inputSelectors) {
+                const isGeneric = GENERIC_INPUT_SELECTORS.has(selector);
                 const candidates = queryAllDeep(document, selector).filter(el =>
-                    visible(el) && isEditable(el) && !isSearchOrFilter(el) && noMessageContainer(el) && !hasAncestorMatching(el, '[aria-hidden="true"]')
+                    visible(el) && isEditable(el) && (!isGeneric || !isSearchOrFilter(el)) && noMessageContainer(el) && !hasAncestorMatching(el, '[aria-hidden="true"]')
                 );
                 if (!candidates.length) continue;
-                if (candidates.length > 1 && GENERIC_INPUT_SELECTORS.has(selector)) {
+                if (candidates.length > 1 && isGeneric) {
                     candidates.sort((a, b) => (b.getBoundingClientRect?.().top || 0) - (a.getBoundingClientRect?.().top || 0));
                 }
                 return candidates[0];
             }
             return null;
+        };
+
+        const describeEl = el => {
+            if (!el) return 'null';
+            const tag = (el.tagName || '?').toLowerCase();
+            const id = el.getAttribute?.('id') ? `#${el.getAttribute('id')}` : '';
+            const tid = el.getAttribute?.('data-testid') ? `[testid="${el.getAttribute('data-testid')}"]` : '';
+            const aria = el.getAttribute?.('aria-label') ? `[aria="${String(el.getAttribute('aria-label')).slice(0, 28)}"]` : '';
+            const ph = el.getAttribute?.('placeholder') || el.getAttribute?.('data-placeholder') || '';
+            const phPart = ph ? `[ph="${String(ph).slice(0, 28)}"]` : '';
+            return `${tag}${id}${tid}${aria}${phPart}`;
+        };
+        const buildDebugInfo = (reason, extra = {}) => {
+            getSearchRoots(document);
+            const urlShort = `${location.hostname || ''}${location.pathname || ''}`.slice(0, 65);
+            const ready = typeof document.readyState === 'string' ? document.readyState : '?';
+            const vis = typeof document.visibilityState === 'string' ? document.visibilityState : '?';
+            const title = norm(document.title || '').slice(0, 36);
+            const parts = [
+                `url=${urlShort}`,
+                `ready=${ready}`,
+                `vis=${vis}`,
+                `frames=${lastFrameStats.iframes}${lastFrameStats.xOriginIframes ? `(${lastFrameStats.xOriginIframes}x-origin)` : ''}`,
+                `shadows=${lastFrameStats.shadows}`
+            ];
+            if (title) parts.push(`title="${title}"`);
+            if (reason === 'NO_COMPOSER' || reason === 'DISABLED' || reason === 'MODAL') {
+                const rawEditables = queryAllDeep(document, 'textarea, [contenteditable], [role="textbox"]');
+                const samples = rawEditables.slice(0, 3).map(el => {
+                    const why = [];
+                    if (!visible(el)) why.push('hidden');
+                    if (!isEditable(el)) why.push('non-edit');
+                    if (isSearchOrFilter(el)) why.push('search');
+                    if (!noMessageContainer(el)) why.push('in-msg');
+                    if (hasAncestorMatching(el, '[aria-hidden="true"]')) why.push('aria-hidden');
+                    if (el.matches?.(':disabled') || el.getAttribute?.('aria-disabled') === 'true') why.push('disabled');
+                    return `${describeEl(el)}(${why.join(',') || 'ok'})`;
+                });
+                parts.push(`editables=${rawEditables.length}${samples.length ? `[${samples.join('; ')}]` : ''}`);
+            }
+            if (extra.buttonsDebug) parts.push(`btns=${extra.buttonsDebug}`);
+            if (extra.draftPreview !== undefined) parts.push(`draft="${String(extra.draftPreview).slice(0, 30)}"`);
+            return parts.join(' · ');
         };
 
         const isGenerating = () => {
@@ -1318,7 +1409,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             const users = getUserNodes();
             const lastUser = users.at(-1);
             if (userMessageMatches(lastUser, message)) return reply('DELIVERY_CONFIRMED', 'Last user message matches');
-            return reply('DELIVERY_UNCONFIRMED', `Last user message did not match (${users.length} user messages on page)`);
+            return reply('DELIVERY_UNCONFIRMED', `Last user message did not match (${users.length} user messages on page)`, { debug: buildDebugInfo('DELIVERY_UNCONFIRMED') });
         }
 
         if (mode === 'rate_limit_check') {
@@ -1327,11 +1418,12 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             const composer = findComposer();
             const composerDisabled = !composer || composer.matches?.(':disabled') || composer.getAttribute('aria-disabled') === 'true';
             const banner = detectRateLimitBanner();
+            const baseMeta = { hasComposer: !!composer, iframeCount: lastFrameStats.iframes, composerDisabled, userMessageCount, pathname: location.pathname };
             if (banner.detected) {
-                return reply('RATE_LIMITED', banner.text, { rateLimited: true, bannerText: banner.text, composerDisabled, generating, userMessageCount, pathname: location.pathname });
+                return reply('RATE_LIMITED', banner.text, { ...baseMeta, rateLimited: true, bannerText: banner.text, generating });
             }
-            if (generating) return reply('BUSY', 'Assistant is currently generating', { rateLimited: false, composerDisabled, generating: true, userMessageCount, pathname: location.pathname });
-            return reply('NOT_RATE_LIMITED', 'No rate-limit banner detected', { rateLimited: false, composerDisabled, generating: false, userMessageCount, pathname: location.pathname });
+            if (generating) return reply('BUSY', 'Assistant is currently generating', { ...baseMeta, rateLimited: false, generating: true });
+            return reply('NOT_RATE_LIMITED', 'No rate-limit banner detected', { ...baseMeta, rateLimited: false, generating: false });
         }
 
         if (isGenerating()) return reply('BUSY', 'Assistant is currently generating a response');
@@ -1342,13 +1434,20 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         }
         const deadline = Date.now() + 5000;
         let input = findComposer();
-        while (!input && Date.now() < deadline) { await sleep(300); input = findComposer(); }
+        for (let attempt = 0; !input && attempt < 16 && Date.now() < deadline; attempt++) {
+            await sleep(300);
+            cachedDocRoots = null;
+            input = findComposer();
+        }
         if (!input) {
             if (mode === 'proceed' || mode === 'queued') {
                 const banner = detectRateLimitBanner();
                 if (banner.detected) return reply('RATE_LIMITED', banner.text, { rateLimited: true, bannerText: banner.text, composerDisabled: true, userMessageCount: userMessageCountNow });
             }
-            return reply('NO_COMPOSER', 'Chat input box not found');
+            return reply('NO_COMPOSER', 'Chat input box not found', {
+                iframeCount: lastFrameStats.iframes,
+                debug: buildDebugInfo('NO_COMPOSER')
+            });
         }
 
         const modalSelectors = 'dialog[open], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [role="dialog"][data-state="open"]';
@@ -1357,7 +1456,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             const box = input.getBoundingClientRect();
             const hit = document.elementFromPoint(Math.max(0, Math.min(innerWidth - 1, box.left + box.width / 2)), Math.max(0, Math.min(innerHeight - 1, box.top + box.height / 2)));
             const container = input.closest('form, fieldset, rich-textarea, input-area-v2') || input;
-            if (!hit || !(hit === container || container.contains?.(hit))) return reply('MODAL', 'A modal dialog is blocking the composer');
+            if (!hit || !(hit === container || container.contains?.(hit))) return reply('MODAL', 'A modal dialog is blocking the composer', { debug: buildDebugInfo('MODAL') });
         }
 
         if (input.matches?.(':disabled') || input.getAttribute('aria-disabled') === 'true') {
@@ -1365,7 +1464,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                 const banner = detectRateLimitBanner();
                 if (banner.detected) return reply('RATE_LIMITED', banner.text, { rateLimited: true, bannerText: banner.text, composerDisabled: true, userMessageCount: userMessageCountNow });
             }
-            return reply('DISABLED', 'Composer is disabled');
+            return reply('DISABLED', 'Composer is disabled', { debug: buildDebugInfo('DISABLED') });
         }
 
         const read = () => ('value' in input ? String(input.value) : String(input.innerText || input.textContent || ''));
@@ -1537,8 +1636,25 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                 pressEnter();
             }
         }
-        if (!usedButton) return reply('SEND_NOT_FOUND', 'Send button not available and Enter did not submit');
-        return reply('SEND_NOT_ACCEPTED', 'Clicked Send but UI did not confirm delivery', evidence);
+        const localBtns = getComposerRoots().slice(0, 3).flatMap(r => queryAllDeep(r, 'button'));
+        const seenBtns = new Set();
+        const btnSamples = [];
+        for (const b of localBtns) {
+            if (seenBtns.has(b) || btnSamples.length >= 4) continue;
+            seenBtns.add(b);
+            const why = [];
+            if (!visible(b)) why.push('hidden');
+            if (b.disabled) why.push('disabled');
+            if (b.getAttribute?.('aria-disabled') === 'true') why.push('aria-disabled');
+            if (EXCLUDED_BTN_RE.test(label(b))) why.push('excluded');
+            btnSamples.push(`${describeEl(b)}(${why.join(',') || 'ok'})`);
+        }
+        const debug = buildDebugInfo(usedButton ? 'SEND_NOT_ACCEPTED' : 'SEND_NOT_FOUND', {
+            buttonsDebug: `${seenBtns.size}[${btnSamples.join('; ')}]`,
+            draftPreview: norm(readLive())
+        });
+        if (!usedButton) return reply('SEND_NOT_FOUND', 'Send button not available and Enter did not submit', { debug });
+        return reply('SEND_NOT_ACCEPTED', 'Clicked Send but UI did not confirm delivery', { ...evidence, debug });
     })();
 }
 

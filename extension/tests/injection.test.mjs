@@ -136,7 +136,7 @@ function runInjected(root, message, mode, platform, url = 'https://claude.ai/cha
     const ctx = vm.createContext({
         document: doc,
         window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
-        location: { href: url, pathname: new URL(url).pathname },
+        location: { href: url, hostname: new URL(url).hostname, pathname: new URL(url).pathname },
         getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
         HTMLTextAreaElement: class {},
         HTMLInputElement: class {},
@@ -271,4 +271,25 @@ test('Gemini / Antigravity adapter ignores "Send feedback", detects quota banner
     assert.equal(brokenClicks, 1);
     assert.equal(submittedText, 'proceed');
     assert.equal(feedbackClicks, 0);
+});
+
+test('NO_COMPOSER returns rich debug diagnostics and chat composers mentioning "search" are not rejected', async () => {
+    // 1. Page with only a hidden textarea -> returns NO_COMPOSER with diagnostic debug string
+    const emptyRoot = new FakeEl('body');
+    const hiddenTa = emptyRoot.append(new FakeEl('textarea', { id: 'hidden-box', placeholder: 'Hidden' }));
+    hiddenTa._visible = false;
+    const missing = await runInjected(emptyRoot, 'hi', 'ping', 'chatgpt', 'https://chatgpt.com/settings');
+    assert.equal(missing.code, 'NO_COMPOSER');
+    assert.match(missing.debug, /url=chatgpt\.com\/settings/);
+    assert.match(missing.debug, /editables=1\[textarea#hidden-box\[ph="Hidden"\]\(hidden\)\]/);
+
+    // 2. ChatGPT composer in Search mode ("Search the web") must still be found and submitted
+    const chatRoot = new FakeEl('body');
+    const form = chatRoot.append(new FakeEl('form', { 'data-chatgpt-composer': 'true' }));
+    const editor = form.append(new FakeEl('div', { id: 'prompt-textarea', contenteditable: 'true', 'data-placeholder': 'Search the web' }));
+    const sendBtn = form.append(new FakeEl('button', { 'data-testid': 'send-button', 'aria-label': 'Send prompt' }));
+    sendBtn.addEventListener('click', () => { editor.textContent = ''; editor.innerText = ''; });
+
+    const sent = await runInjected(chatRoot, 'hi', 'ping', 'chatgpt', 'https://chatgpt.com/c/search-mode');
+    assert.equal(sent.code, 'SENT');
 });

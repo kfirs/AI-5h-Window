@@ -418,9 +418,19 @@ function renderTabs() {
         : `No ping tab selected — will reuse an existing open ${meta.name} tab for "hi".`;
 }
 
+function formatLogUrl(url) {
+    if (!url) return '';
+    try {
+        const u = new URL(url);
+        return `${u.hostname}${u.pathname}`.slice(0, 52);
+    } catch {
+        return String(url).slice(0, 52);
+    }
+}
+
 function renderLogs(logs) {
     const list = Array.isArray(logs) ? logs.slice(0, 20) : [];
-    const sig = `${activePlatform}|${list.map(e => `${e.timestamp}:${e.code}:${e.detail || ''}`).join('|')}`;
+    const sig = `${activePlatform}|${list.map(e => `${e.timestamp}:${e.code}:${e.title || ''}:${e.detail || ''}:${e.debug || ''}`).join('|')}`;
     if (sig === lastLogsSig) return;
     const hadPrevious = lastLogsSig !== '';
     lastLogsSig = sig;
@@ -450,10 +460,25 @@ function renderLogs(logs) {
         time.className = 'log-time';
         time.textContent = formatShortTime(entry.timestamp);
         top.append(label, time);
+        item.append(top);
+        if (entry.title || entry.url) {
+            const tabLine = document.createElement('div');
+            tabLine.className = 'log-tab';
+            const urlPart = formatLogUrl(entry.url);
+            tabLine.textContent = entry.title && urlPart ? `${entry.title} (${urlPart})` : (entry.title || urlPart);
+            tabLine.title = entry.url || entry.title || '';
+            item.append(tabLine);
+        }
         const detail = document.createElement('div');
         detail.className = 'log-detail';
         detail.textContent = entry.detail || '';
-        item.append(top, detail);
+        item.append(detail);
+        if (entry.debug) {
+            const dbg = document.createElement('div');
+            dbg.className = 'log-debug';
+            dbg.textContent = entry.debug;
+            item.append(dbg);
+        }
         root.append(item);
     }
     knownLogKeys = nextKeys;
@@ -673,6 +698,25 @@ $('saveBtn').addEventListener('click', () => runAction(
     () => call('SAVE_SETTINGS', { settings: readSettingsForm() }),
     `${getPlatform(activePlatform).name} settings saved.`
 ));
+
+$('copyLogsBtn')?.addEventListener('click', async () => {
+    const logs = state?.logs || [];
+    if (!logs.length) return showFeedback('No activity logs to copy.', true);
+    const lines = logs.slice(0, 20).map(e => {
+        const [label] = LOG_META[e.code] || [e.code];
+        const ts = formatShortTime(e.timestamp);
+        const tabPart = e.title || e.url ? ` | tab=${e.title || ''} (${e.url || ''})` : '';
+        const dbgPart = e.debug ? `\n  [debug] ${e.debug}` : '';
+        return `[${ts}] ${label}${tabPart}\n  ${e.detail || ''}${dbgPart}`;
+    });
+    const text = `AI 5h Window (${activePlatform}) logs:\n${lines.join('\n')}`;
+    try {
+        await navigator.clipboard.writeText(text);
+        showFeedback(`Copied ${logs.length} log entr${logs.length === 1 ? 'y' : 'ies'} to clipboard.`);
+    } catch {
+        showFeedback('Could not access clipboard.', true);
+    }
+});
 
 $('clearLogsBtn').addEventListener('click', () => runAction(
     () => call('CLEAR_LOGS'),

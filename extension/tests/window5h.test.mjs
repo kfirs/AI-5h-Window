@@ -200,3 +200,23 @@ test('Antigravity tabs are grouped under Gemini and can be targeted as the Gemin
 
     assert.deepEqual(stub.histories.filter(h => h.type === 'ping' && h.platform === 'gemini').map(x => [x.tabId, x.message]), [[30, 'hi']]);
 }));
+
+test('Auto ping tab selection skips tabs without a composer (composerDisabled: true)', () => withClock(async clock => {
+    const stub = mockChrome({
+        101: [
+            { id: 40, windowId: 101, title: 'ChatGPT Settings', url: 'https://chatgpt.com/#settings', status: 'complete' },
+            { id: 41, windowId: 101, title: 'ChatGPT Active Chat', url: 'https://chatgpt.com/c/live', status: 'complete' }
+        ]
+    });
+    await import('../background.js?v3-composer-pref');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    stub.scanReplies.set(40, { code: 'NOT_RATE_LIMITED', rateLimited: false, composerDisabled: true, hasComposer: false, userMessageCount: 0 });
+    stub.scanReplies.set(41, { code: 'NOT_RATE_LIMITED', rateLimited: false, composerDisabled: false, hasComposer: true, userMessageCount: 2 });
+
+    await call({ type: 'START', platform: 'chatgpt', settings: { windowMinutes: 300 } });
+    clock.setMinutes(300);
+    await stub.alarm('chatgpt');
+
+    assert.deepEqual(stub.histories.filter(h => h.type === 'ping' && h.platform === 'chatgpt').map(x => [x.tabId, x.message]), [[41, 'hi']]);
+}));
