@@ -293,3 +293,26 @@ test('NO_COMPOSER returns rich debug diagnostics and chat composers mentioning "
     const sent = await runInjected(chatRoot, 'hi', 'ping', 'chatgpt', 'https://chatgpt.com/c/search-mode');
     assert.equal(sent.code, 'SENT');
 });
+
+test('ChatGPT detects plain Tailwind rate-limit banner above <form> while ignoring <nav> sidebar titles', async () => {
+    const root = new FakeEl('body');
+    const nav = root.append(new FakeEl('nav'));
+    nav.append(new FakeEl('div', {}, '5-hour limit reached - resets 4:30 PM'));
+    const main = root.append(new FakeEl('main'));
+    const thread = main.append(new FakeEl('div', { id: 'thread-bottom-container' }));
+    const form = thread.append(new FakeEl('form', { 'data-chatgpt-composer': 'true' }));
+    form.append(new FakeEl('div', { id: 'prompt-textarea', contenteditable: 'true' }));
+
+    // Only sidebar nav has limit text -> must NOT false-positive
+    const clean = await runInjected(root, '', 'rate_limit_check', 'chatgpt', 'https://chatgpt.com/c/123');
+    assert.equal(clean.code, 'NOT_RATE_LIMITED');
+
+    // Plain Tailwind banner div above <form> (no role="alert", no class*="limit") -> MUST detect RATE_LIMITED
+    const banner = new FakeEl('div', { class: 'flex items-center rounded-2xl border px-4 py-3 text-sm' },
+        "You've reached the current usage cap for GPT-5. You can continue with the default model now, or try again after 19:30.");
+    thread.append(banner);
+
+    const limited = await runInjected(root, '', 'rate_limit_check', 'chatgpt', 'https://chatgpt.com/c/123');
+    assert.equal(limited.code, 'RATE_LIMITED');
+    assert.match(limited.bannerText, /usage cap.*19:30/i);
+});

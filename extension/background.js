@@ -544,7 +544,18 @@ async function scanRateLimits(platformId, { logSummary = true, updateScanAt = fa
         await logEvent(p, { code: 'SYNCED', title: '5h Timer', detail: `Auto-synced reset time from banner to ${new Date(syncedTo).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` });
     }
     if (logSummary) {
-        await logEvent(p, { code: 'SCANNED', title: 'Tab Scan', detail: `Scanned ${tabs.length} ${meta.name} tab(s); found ${pausedTabs.length} paused on a rate-limit banner.` });
+        const summaryDebug = scans.slice(0, 6).map(({ tab, res }) => {
+            const t = String(tab.title || meta.name).slice(0, 22);
+            if (res.code === 'RATE_LIMITED') return `${t}:PAUSED("${String(res.bannerText || '').slice(0, 45)}")`;
+            const hint = res.nearBannerText ? ` near="${String(res.nearBannerText).slice(0, 50)}"` : '';
+            return `${t}:${res.code}${res.hasComposer === false ? '/no-box' : ''}${hint}`;
+        }).join(' | ');
+        await logEvent(p, {
+            code: 'SCANNED',
+            title: 'Tab Scan',
+            debug: summaryDebug || undefined,
+            detail: `Scanned ${tabs.length} ${meta.name} tab(s); found ${pausedTabs.length} paused on a rate-limit banner.`
+        });
     }
     return { scanned: tabs.length, pausedTabs, syncedTo };
 }
@@ -1347,17 +1358,20 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
 
         const detectRateLimitBanner = () => {
             const patterns = [
-                /you(?:'ve|\s+have)\s+reached\s+(?:your|our|the)\s+[^.\n]{0,60}(?:limit|quota)/i,
-                /you(?:'ve|\s+have)\s+hit\s+(?:your|the)\s+(?:session|usage|message|rate|5[- ]?hour)\s+(?:limit|quota)/i,
-                /5[- ]?hour\s+(?:limit|quota)\s+(?:reached|exceeded|exhausted)/i,
-                /reached\s+(?:your|our|the)\s+(?:maximum|current|usage|message|rate|session|plan|plus|pro|free|gpt|claude|gemini|model)[-\w.\s]{0,30}(?:limit|quota)/i,
-                /(?:limit|quota)\s+(?:will\s+)?(?:resets?|refresh(?:es)?)\s+(?:after|at|in|\d)/i,
+                /you(?:'ve|\s+have)\s+reached\s+(?:your|our|the)\s+[^.\n]{0,70}(?:limit|quota|cap)/i,
+                /you(?:'ve|\s+have)\s+hit\s+(?:your|our|the)\s+[^.\n]{0,60}(?:limit|quota|cap)/i,
+                /5[- ]?h(?:our)?\s+(?:limit|quota|cap)\s+(?:reached|exceeded|exhausted)/i,
+                /reached\s+(?:your|our|the)\s+(?:maximum|current|usage|message|rate|session|plan|plus|pro|free|gpt|o1|o3|o4|claude|gemini|model)[-\w.\s]{0,35}(?:limit|quota|cap)/i,
+                /(?:limit|quota|cap)\s+(?:will\s+)?(?:resets?|refresh(?:es)?)\s+(?:after|at|in|\d)/i,
                 /(?:resets?|refresh(?:es)?)\s+(?:at\s+|after\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i,
-                /responses\s+will\s+use\s+(?:another|a\s+different)\s+model\s+until\s+your\s+(?:limit|quota)\s+resets/i,
-                /too\s+many\s+requests\s+in\s+\d+\s+hour/i,
-                /usage\s+(?:cap|limit)\s+reached|rate\s+limit\s+(?:reached|exceeded)|message\s+limit\s+reached|session\s+limit\s+reached|quota\s+(?:limit\s+)?(?:reached|exceeded|exhausted)/i,
-                /please\s+try\s+again\s+(?:after|at|in)\s+(?:\d{1,2}:\d{2}|\d+\s*(?:hour|hr|minute|min))/i,
-                /הגעת\s+למגבלת|מגבלת\s+(?:הודעות|שימוש|קצב)|המגבלה\s+תתאפס|יתאפס\s+(?:בשעה|לאחר|בעוד)/i
+                /(?:resets?|refresh(?:es)?)\s+(?:at|after)\s+\d{1,2}:\d{2}\b/i,
+                /(?:resets?|refresh(?:es)?)\s+in\s+\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m)\b/i,
+                /responses\s+will\s+use\s+[^.\n]{0,50}until\s+your\s+(?:limit|quota|cap)\s+resets/i,
+                /too\s+many\s+(?:requests|messages)\b/i,
+                /maximum\s+number\s+of\s+(?:messages|requests|prompts)\b/i,
+                /(?:usage|rate|message|session|quota)\s+(?:cap|limit)\s+(?:reached|exceeded|exhausted)|quota\s+(?:reached|exceeded|exhausted)/i,
+                /try\s+again\s+(?:after|at|in)\s+(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}|\d+\s*(?:hour|hr|minute|min))/i,
+                /הגעת\s+למגבלת|מגבלת\s+(?:הודעות|שימוש|קצב|תוכנית)|המגבלה\s+תתאפס|יתאפס\s+(?:בשעה|לאחר|בעוד)|יותר\s+מדי\s+(?:בקשות|הודעות)|נסה\s+שוב\s+(?:בעוד|אחרי|לאחר|בשעה)/i
             ];
             const selectors = [
                 '[data-testid*="rate-limit"]', '[data-testid*="usage-limit"]', '[data-testid*="limit-banner"]',
@@ -1365,26 +1379,74 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                 '[data-testid*="limit"]', '[data-testid*="quota"]', '[role="alert"]', '[role="status"]',
                 '[data-testid*="banner"]', '[data-testid*="callout"]', '[data-testid*="toast"]',
                 'form [class*="limit"]', 'main [class*="limit"]', 'fieldset [class*="limit"]',
-                '[class*="quota"]', '[class*="rate-limit"]',
+                '[class*="quota"]', '[class*="rate-limit"]', '[class*="banner"]', '[class*="toast"]',
+                '#thread-bottom-container > div', '#thread-bottom > div',
                 'form > div', 'fieldset > div', 'main aside', 'snack-bar-container', '.mat-mdc-snack-bar-label'
             ];
             const seen = new Set();
+            const isNavOrEditable = el => {
+                const tag = (el.tagName || '').toUpperCase();
+                if (tag === 'NAV' || tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SCRIPT' || tag === 'STYLE') return true;
+                if (el.getAttribute?.('role') === 'navigation') return true;
+                const ce = el.getAttribute?.('contenteditable');
+                return ce === '' || ce === 'true' || ce === 'plaintext-only';
+            };
+            const checkEl = el => {
+                if (!el || seen.has(el)) return null;
+                seen.add(el);
+                if (isNavOrEditable(el)) return null;
+                if (!visible(el) || !noMessageContainer(el) || hasAncestorMatching(el, '[aria-hidden="true"], [inert], nav, [role="navigation"]')) return null;
+                if (el.querySelector?.(adapter.messageContainerSelector)) return null;
+                const text = norm(el.innerText || el.textContent || '').replace(/\s+/g, ' ');
+                const testId = String(el.getAttribute?.('data-testid') || '');
+                const explicitTestId = /rate[-_]?limit|usage[-_]?limit|limit[-_]?banner|limit[-_]?reached|message[-_]?limit|session[-_]?limit/i.test(testId);
+                if (explicitTestId && text.length <= 600) return { detected: true, text: text.slice(0, 240) || testId };
+                if (text.length >= 10 && text.length <= 600 && patterns.some(re => re.test(text))) {
+                    return { detected: true, text: text.slice(0, 240) };
+                }
+                return null;
+            };
             for (const selector of selectors) {
                 for (const el of queryAllDeep(document, selector)) {
-                    if (seen.has(el)) continue;
-                    seen.add(el);
-                    if (!visible(el) || !noMessageContainer(el) || hasAncestorMatching(el, '[aria-hidden="true"], [inert]')) continue;
-                    if (el.querySelector?.(adapter.messageContainerSelector)) continue;
-                    const text = norm(el.innerText || el.textContent || '').replace(/\s+/g, ' ');
-                    const testId = String(el.getAttribute?.('data-testid') || '');
-                    const explicitTestId = /rate[-_]?limit|usage[-_]?limit|limit[-_]?banner|limit[-_]?reached|message[-_]?limit|session[-_]?limit/i.test(testId);
-                    if (explicitTestId && text.length <= 600) return { detected: true, text: text.slice(0, 240) || testId };
-                    if (text.length >= 10 && text.length <= 600 && patterns.some(re => re.test(text))) {
-                        return { detected: true, text: text.slice(0, 240) };
-                    }
+                    const hit = checkEl(el);
+                    if (hit) return hit;
                 }
             }
+            // Walk non-message, non-nav UI inside <main> (catches plain Tailwind banners above/replacing the composer)
+            const walkNonMessage = (node, depth = 0) => {
+                if (!node || depth > 9) return null;
+                if (isNavOrEditable(node)) return null;
+                if (node.matches?.(adapter.messageContainerSelector)) return null;
+                const hit = checkEl(node);
+                if (hit) return hit;
+                const kids = node.children || [];
+                for (let i = 0; i < kids.length; i++) {
+                    const found = walkNonMessage(kids[i], depth + 1);
+                    if (found) return found;
+                }
+                return null;
+            };
+            const mainRoot = document.querySelector?.('main') || document.body;
+            if (mainRoot) {
+                const hit = walkNonMessage(mainRoot, 0);
+                if (hit) return hit;
+            }
             return { detected: false, text: '' };
+        };
+
+        const sampleNearComposerBanner = composer => {
+            const form = composer?.closest?.('form, fieldset, input-area-v2') || document.querySelector?.('form');
+            const wrapper = form ? parentOf(form) : null;
+            if (!wrapper || wrapper.querySelector?.(adapter.messageContainerSelector)) return '';
+            const bits = [];
+            for (const child of wrapper.children || []) {
+                if (child === form || !visible(child) || !noMessageContainer(child)) continue;
+                const t = norm(child.innerText || child.textContent || '').replace(/\s+/g, ' ');
+                if (t.length >= 12 && t.length <= 240 && !/^(?:chatgpt can make mistakes|claude can make mistakes)/i.test(t)) {
+                    bits.push(t);
+                }
+            }
+            return bits.join(' / ').slice(0, 140);
         };
 
         const getUserNodes = () => queryAllDeep(document, adapter.userMessageSelectors);
@@ -1418,7 +1480,8 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             const composer = findComposer();
             const composerDisabled = !composer || composer.matches?.(':disabled') || composer.getAttribute('aria-disabled') === 'true';
             const banner = detectRateLimitBanner();
-            const baseMeta = { hasComposer: !!composer, iframeCount: lastFrameStats.iframes, composerDisabled, userMessageCount, pathname: location.pathname };
+            const nearBannerText = banner.detected ? '' : sampleNearComposerBanner(composer);
+            const baseMeta = { hasComposer: !!composer, iframeCount: lastFrameStats.iframes, composerDisabled, userMessageCount, pathname: location.pathname, ...(nearBannerText ? { nearBannerText } : {}) };
             if (banner.detected) {
                 return reply('RATE_LIMITED', banner.text, { ...baseMeta, rateLimited: true, bannerText: banner.text, generating });
             }
