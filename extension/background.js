@@ -1393,9 +1393,9 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
 
         const detectRateLimitBanner = () => {
             const patterns = [
-                /you(?:'ve|\s+have)\s+reached\s+(?:your|our|the)\s+[^.\n]{0,70}(?:limit|quota|cap)/i,
-                /you(?:'ve|\s+have)\s+hit\s+(?:your|our|the)\s+[^.\n]{0,60}(?:limit|quota|cap)/i,
-                /5[- ]?h(?:our)?\s+(?:limit|quota|cap)\s+(?:reached|exceeded|exhausted)/i,
+                /you(?:'ve|\s+have)?\s+reached\s+(?:your|our|the)\s+[^.\n]{0,70}(?:limit|quota|cap)/i,
+                /you(?:'ve|\s+have)?\s+hit\s+(?:your|our|the)\s+[^.\n]{0,60}(?:limit|quota|cap)/i,
+                /5[- ]?h(?:our)?\s+(?:limit|quota|cap)\s+(?:reached|exceeded|exhausted|hit)/i,
                 /reached\s+(?:your|our|the)\s+(?:maximum|current|usage|message|rate|session|plan|plus|pro|free|gpt|o1|o3|o4|claude|gemini|model)[-\w.\s]{0,35}(?:limit|quota|cap)/i,
                 /(?:limit|quota|cap)\s+(?:will\s+)?(?:resets?|refresh(?:es)?)\s+(?:after|at|in|\d)/i,
                 /(?:resets?|refresh(?:es)?)\s+(?:at\s+|after\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i,
@@ -1403,8 +1403,9 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                 /(?:resets?|refresh(?:es)?)\s+in\s+\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m)\b/i,
                 /responses\s+will\s+use\s+[^.\n]{0,50}until\s+your\s+(?:limit|quota|cap)\s+resets/i,
                 /too\s+many\s+(?:requests|messages)\b/i,
+                /out\s+of\s+(?:free\s+|plus\s+|pro\s+)?(?:messages|requests|prompts|credits|usage)\b/i,
                 /maximum\s+number\s+of\s+(?:messages|requests|prompts)\b/i,
-                /(?:usage|rate|message|session|quota)\s+(?:cap|limit)\s+(?:reached|exceeded|exhausted)|quota\s+(?:reached|exceeded|exhausted)/i,
+                /(?:hourly|daily|weekly|usage|rate|message|session|quota|plan)\s+(?:cap|limit)\s+(?:reached|exceeded|exhausted|hit)|quota\s+(?:reached|exceeded|exhausted)/i,
                 /try\s+again\s+(?:after|at|in)\s+(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}|\d+\s*(?:hour|hr|minute|min))/i,
                 /הגעת\s+למגבלת|מגבלת\s+(?:הודעות|שימוש|קצב|תוכנית)|המגבלה\s+תתאפס|יתאפס\s+(?:בשעה|לאחר|בעוד)|יותר\s+מדי\s+(?:בקשות|הודעות)|נסה\s+שוב\s+(?:בעוד|אחרי|לאחר|בשעה)/i
             ];
@@ -1418,10 +1419,12 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                 '#thread-bottom-container > div', '#thread-bottom > div',
                 'form > div', 'fieldset > div', 'main aside', 'snack-bar-container', '.mat-mdc-snack-bar-label'
             ];
+            const messageBubbleSelector = platform === 'chatgpt' ? '[data-message-author-role]' : adapter.messageContainerSelector;
+            const notInBubble = el => !hasAncestorMatching(el, messageBubbleSelector);
             const seen = new Set();
-            const isNavOrEditable = el => {
+            const isSkippedNode = el => {
                 const tag = (el.tagName || '').toUpperCase();
-                if (tag === 'NAV' || tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SCRIPT' || tag === 'STYLE') return true;
+                if (tag === 'NAV' || tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG') return true;
                 if (el.getAttribute?.('role') === 'navigation') return true;
                 const ce = el.getAttribute?.('contenteditable');
                 return ce === '' || ce === 'true' || ce === 'plaintext-only';
@@ -1429,9 +1432,9 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             const checkEl = el => {
                 if (!el || seen.has(el)) return null;
                 seen.add(el);
-                if (isNavOrEditable(el)) return null;
-                if (!visible(el) || !noMessageContainer(el) || hasAncestorMatching(el, '[aria-hidden="true"], [inert], nav, [role="navigation"]')) return null;
-                if (el.querySelector?.(adapter.messageContainerSelector)) return null;
+                if (isSkippedNode(el)) return null;
+                if (!visible(el) || !notInBubble(el) || hasAncestorMatching(el, '[aria-hidden="true"], [inert], nav, [role="navigation"]')) return null;
+                if (el.querySelector?.(messageBubbleSelector)) return null;
                 const text = norm(el.innerText || el.textContent || '').replace(/\s+/g, ' ');
                 const testId = String(el.getAttribute?.('data-testid') || '');
                 const explicitTestId = /rate[-_]?limit|usage[-_]?limit|limit[-_]?banner|limit[-_]?reached|message[-_]?limit|session[-_]?limit/i.test(testId);
@@ -1447,11 +1450,11 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                     if (hit) return hit;
                 }
             }
-            // Walk non-message, non-nav UI inside <main> (catches plain Tailwind banners above/replacing the composer)
+            // Walk non-message, non-nav UI inside <main> (catches deeply nested Tailwind banners & turn-level error cards)
             const walkNonMessage = (node, depth = 0) => {
-                if (!node || depth > 9) return null;
-                if (isNavOrEditable(node)) return null;
-                if (node.matches?.(adapter.messageContainerSelector)) return null;
+                if (!node || depth > 24) return null;
+                if (isSkippedNode(node)) return null;
+                if (node.matches?.(messageBubbleSelector)) return null;
                 const hit = checkEl(node);
                 if (hit) return hit;
                 const kids = node.children || [];
@@ -1466,20 +1469,28 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                 const hit = walkNonMessage(mainRoot, 0);
                 if (hit) return hit;
             }
+            // Also detect an interrupted response showing a "Continue generating" button so we send "proceed" instead of "hi"
+            const continueBtn = queryAllDeep(mainRoot || document, 'button').find(btn =>
+                visible(btn) && notInBubble(btn) && /^(?:continue generating|continue response|המשך יצירה)$/i.test(label(btn))
+            );
+            if (continueBtn) return { detected: true, text: label(continueBtn) };
             return { detected: false, text: '' };
         };
 
         const sampleNearComposerBanner = composer => {
             const form = composer?.closest?.('form, fieldset, input-area-v2') || document.querySelector?.('form');
-            const wrapper = form ? parentOf(form) : null;
-            if (!wrapper || wrapper.querySelector?.(adapter.messageContainerSelector)) return '';
+            let cur = form ? parentOf(form) : null;
             const bits = [];
-            for (const child of wrapper.children || []) {
-                if (child === form || !visible(child) || !noMessageContainer(child)) continue;
-                const t = norm(child.innerText || child.textContent || '').replace(/\s+/g, ' ');
-                if (t.length >= 12 && t.length <= 240 && !/^(?:chatgpt can make mistakes|claude can make mistakes)/i.test(t)) {
-                    bits.push(t);
+            for (let depth = 0; cur && depth < 3; depth++) {
+                if (cur.querySelector?.(adapter.messageContainerSelector)) break;
+                for (const child of cur.children || []) {
+                    if (child === form || child.contains?.(form) || !visible(child) || !noMessageContainer(child)) continue;
+                    const t = norm(child.innerText || child.textContent || '').replace(/\s+/g, ' ');
+                    if (t.length >= 12 && t.length <= 240 && !/^(?:chatgpt can make mistakes|claude can make mistakes)/i.test(t) && !bits.includes(t)) {
+                        bits.push(t);
+                    }
                 }
+                cur = parentOf(cur);
             }
             return bits.join(' / ').slice(0, 140);
         };

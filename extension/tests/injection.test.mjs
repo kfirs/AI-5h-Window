@@ -362,3 +362,29 @@ test('Multi-line prompts tolerate ProseMirror double newlines and 0x0 stop butto
     const res = await fn('Line 1\nLine 2', 'queued', 'chatgpt');
     assert.equal(res.code, 'SENT');
 });
+
+test('Detects deeply nested banners (>12 levels), ChatGPT turn-level error cards, and Continue generating buttons', async () => {
+    // 1. Deeply nested plain Tailwind banner (13 divs inside <main>)
+    const deepRoot = new FakeEl('body');
+    let cur = deepRoot.append(new FakeEl('main'));
+    for (let i = 0; i < 13; i++) cur = cur.append(new FakeEl('div', { class: 'flex' }));
+    cur.append(new FakeEl('div', { class: 'rounded-xl' }, 'You hit your Plus plan limit. Resets at 21:00.'));
+    const deepRes = await runInjected(deepRoot, '', 'rate_limit_check', 'chatgpt', 'https://chatgpt.com/c/deep');
+    assert.equal(deepRes.code, 'RATE_LIMITED');
+
+    // 2. ChatGPT rate-limit error card inside <article data-testid="conversation-turn-8"> (outside [data-message-author-role])
+    const turnRoot = new FakeEl('body');
+    const turnMain = turnRoot.append(new FakeEl('main'));
+    const article = turnMain.append(new FakeEl('article', { 'data-testid': 'conversation-turn-8' }));
+    article.append(new FakeEl('div', { 'data-message-author-role': 'assistant' }, 'Working on step 3...'));
+    article.append(new FakeEl('div', { class: 'border-red-500' }, "You've reached our limit of messages per hour. Try again in 2 hours."));
+    const turnRes = await runInjected(turnRoot, '', 'rate_limit_check', 'chatgpt', 'https://chatgpt.com/c/turn');
+    assert.equal(turnRes.code, 'RATE_LIMITED');
+
+    // 3. Interrupted chat showing "Continue generating" button -> detected as paused so it sends "proceed" instead of "hi"
+    const contRoot = new FakeEl('body');
+    const contMain = contRoot.append(new FakeEl('main'));
+    contMain.append(new FakeEl('button', {}, 'Continue generating'));
+    const contRes = await runInjected(contRoot, '', 'rate_limit_check', 'chatgpt', 'https://chatgpt.com/c/stopped');
+    assert.equal(contRes.code, 'RATE_LIMITED');
+});

@@ -13,7 +13,7 @@ On every 5-hour reset (cycling continuously until stopped):
 
 ## Repository Layout
 
-- `extension/` — Chrome / Edge Manifest V3 extension (**AI 5h Window v3.1.5**)
+- `extension/` — Chrome / Edge Manifest V3 extension (**AI 5h Window v3.1.6**)
 - `cli/` — Zero-dependency Node.js CLI companion (**AI 5h CLI v1.0.0**) for **Claude Code CLI** and **OpenAI Codex CLI**
 
 ---
