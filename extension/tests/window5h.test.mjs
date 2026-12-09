@@ -220,3 +220,71 @@ test('Auto ping tab selection skips tabs without a composer (composerDisabled: t
 
     assert.deepEqual(stub.histories.filter(h => h.type === 'ping' && h.platform === 'chatgpt').map(x => [x.tabId, x.message]), [[41, 'hi']]);
 }));
+
+test('Manual RUN_NOW failure preserves future manual_sync schedule, and stuck ping tab falls back to healthy tab', () => withClock(async clock => {
+    const stub = mockChrome({ 101: [] });
+    await import('../background.js?v3-audit-fixes');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    // 1. User syncs timer to +4h (manual_sync), then clicks Run Check Now with no open tabs -> fails BLOCKED but keeps +4h schedule!
+    const synced = await call({ type: 'SET_NEXT_RESET', platform: 'chatgpt', remainingMinutes: 240 });
+    const manualFail = await call({ type: 'RUN_NOW', platform: 'chatgpt' });
+    assert.equal(manualFail.status, 'blocked');
+    const afterFail = await call({ type: 'GET_STATUS', platform: 'chatgpt', windowId: 101 });
+    assert.equal(afterFail.monitor.nextResetAt, synced.nextResetAt);
+    assert.equal(afterFail.monitor.scheduleReason, 'manual_sync');
+
+    // 2. Open two tabs: tab 50 is broken (NO_COMPOSER even after reload), tab 51 is healthy
+    stub.tabSets[101] = [
+        { id: 50, windowId: 101, title: 'Broken Tab', url: 'https://chatgpt.com/c/broken', status: 'complete' },
+        { id: 51, windowId: 101, title: 'Healthy Tab', url: 'https://chatgpt.com/c/good', status: 'complete' }
+    ];
+    stub.scanReplies.set(50, { code: 'NOT_RATE_LIMITED', rateLimited: false, composerDisabled: true, hasComposer: false, userMessageCount: 0 });
+    stub.scanReplies.set(51, { code: 'NOT_RATE_LIMITED', rateLimited: false, composerDisabled: false, hasComposer: true, userMessageCount: 1 });
+    stub.pingReplies.set(50, { code: 'NO_COMPOSER', detail: 'No box' });
+    stub.pingReplies.set(51, { code: 'SENT', detail: 'OK' });
+
+    // Pin broken tab 50 -> tries 1, 2 (reloads), 3 (still broken) -> try 4 falls back to healthy tab 51!
+    await call({ type: 'SET_PING_TAB', platform: 'chatgpt', tabId: 50 });
+    clock.setMinutes(240);
+    await stub.alarm('chatgpt');
+    clock.setMinutes(241);
+    await stub.alarm('chatgpt');
+    clock.setMinutes(242);
+    await stub.alarm('chatgpt');
+    clock.setMinutes(243);
+    await stub.alarm('chatgpt');
+
+    assert.ok(stub.histories.some(h => h.type === 'reload' && h.tabId === 50));
+    assert.ok(stub.histories.some(h => h.type === 'ping' && h.tabId === 51 && h.message === 'hi'));
+}));
+
+test('Repeated "hi" in verifying mode does not falsely confirm without userMessageCount increase', () => withClock(async clock => {
+    const stub = mockChrome({
+        101: [{ id: 60, windowId: 101, title: 'Ping Chat', url: 'https://chatgpt.com/c/ping', status: 'complete' }]
+    });
+    // Override executeScript verify reply to return same userMessageCount (1) as beforeUserMessages (1)
+    let verifyCount = 0;
+    const origExec = globalThis.chrome.scripting.executeScript;
+    globalThis.chrome.scripting.executeScript = async opts => {
+        if (opts.args[1] === 'verify') {
+            verifyCount++;
+            return [{ result: { code: 'DELIVERY_CONFIRMED', userMessageCount: 1 } }];
+        }
+        return origExec(opts);
+    };
+    stub.pingReplies.set(60, { code: 'SEND_NOT_ACCEPTED', sendClicked: true, beforeUserMessages: 1, repeatedSameMessage: true });
+
+    await import('../background.js?v3-verify-repeat');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    await call({ type: 'START', platform: 'chatgpt', settings: { windowMinutes: 300 } });
+    clock.setMinutes(300);
+    await stub.alarm('chatgpt');
+    clock.setMinutes(301);
+    await stub.alarm('chatgpt');
+
+    const st = await call({ type: 'GET_STATUS', platform: 'chatgpt', windowId: 101 });
+    assert.equal(verifyCount, 1);
+    assert.equal(st.monitor.cycle.status, 'verifying');
+}));

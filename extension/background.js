@@ -704,7 +704,14 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
             clearedRlTabs.push(tab.id);
             await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_SENT', detail: `Sent queued message: "${preview(item.text)}"` });
         } else if (res.code === 'BUSY') {
-            waitingBusy = true;
+            const busyTries = (item.busyTries || 0) + 1;
+            if (busyTries >= 40) {
+                removedIds.add(item.id);
+                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, code: 'QUEUED_BLOCKED', detail: `Tab stayed busy for ${busyTries} checks; skipped queued message: "${preview(item.text)}"` });
+            } else {
+                updatedItems.set(item.id, { ...item, busyTries });
+                waitingBusy = true;
+            }
         } else if (res.sendClicked || res.code === 'SEND_NOT_ACCEPTED') {
             updatedItems.set(item.id, { ...item, status: 'verifying', verifyTries: 0 });
             verifying = true;
@@ -825,8 +832,11 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
                 cycle: { id: cycleId, status: 'completed', manual, action, startedAt: existing?.startedAt || now, finishedAt: doneAt, detail, ...extra }
             };
             if (current.running) {
-                next.nextResetAt = doneAt + normalizeSettings(current.settings).windowMinutes * MINUTE_MS;
-                next.scheduleReason = action === 'queued' ? 'queued_sent' : action === 'proceed' ? 'proceed_sent' : action === 'ping' ? 'ping_sent' : 'completed';
+                const preserveFutureOnManualFail = manual && action === 'blocked' && Number.isFinite(current.nextResetAt) && current.nextResetAt > doneAt;
+                if (!preserveFutureOnManualFail) {
+                    next.nextResetAt = doneAt + normalizeSettings(current.settings).windowMinutes * MINUTE_MS;
+                    next.scheduleReason = action === 'queued' ? 'queued_sent' : action === 'proceed' ? 'proceed_sent' : action === 'ping' ? 'ping_sent' : 'completed';
+                }
             }
             return next;
         });
@@ -853,19 +863,24 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
         }
         const expected = existing.expectedMessage || (existing.action === 'proceed' ? proceedMessage : pingMessage);
         const check = await performTab(tab, expected, 'verify', p);
-        if (check.code === 'DELIVERY_CONFIRMED') {
+        const countIncreased = !existing.repeatedSameMessage || !Number.isFinite(existing.beforeUserMessages) || (Number.isFinite(check.userMessageCount) && check.userMessageCount > existing.beforeUserMessages);
+        if (check.code === 'DELIVERY_CONFIRMED' && countIncreased) {
             const code = existing.action === 'proceed' ? 'PROCEED_SENT' : 'PING_SENT';
-            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code, detail: `Verified "${expected}" in chat.` });
+            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, url: tab.url, code, detail: `Verified "${expected}" in chat.` });
             await completeCycle(existing.action, `Verified "${expected}"`, existing.action === 'proceed' ? [tab.id] : []);
             return { action: existing.action, sentCount: 1, tabIds: [tab.id] };
         }
         const tries = (existing.tries || 0) + 1;
         if (tries >= MAX_VERIFY_RETRIES) {
-            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code: 'BLOCKED', detail: `Could not verify "${expected}" after ${tries} checks; skipped re-clicking to avoid duplicates.` });
+            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, url: tab.url, debug: check.debug, code: 'BLOCKED', detail: `Could not verify "${expected}" after ${tries} checks; skipped re-clicking to avoid duplicates.` });
             await completeCycle('blocked', 'Delivery unconfirmed');
             return { action: existing.action, status: 'blocked' };
         }
-        await scheduleRetry('verifying', existing.action, tab.id, tries, `Verifying "${expected}"...`, { expectedMessage: expected });
+        await scheduleRetry('verifying', existing.action, tab.id, tries, `Verifying "${expected}"...`, {
+            expectedMessage: expected,
+            beforeUserMessages: existing.beforeUserMessages,
+            repeatedSameMessage: existing.repeatedSameMessage
+        });
         return { action: existing.action, status: 'verifying', tabId: tab.id };
     }
 
@@ -947,8 +962,12 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
 
     if (unconfirmedProceed) {
         const tries = (existing?.tries || 0) + 1;
-        await scheduleRetry('verifying', 'proceed', unconfirmedProceed.tab.id, tries, `Verifying "${proceedMessage}"...`, { expectedMessage: proceedMessage });
-        await logEvent(p, { tabId: unconfirmedProceed.tab.id, title: unconfirmedProceed.tab.title || meta.name, code: 'WAITING', detail: `Clicked Send for "${proceedMessage}"; verifying delivery in 30s.` });
+        await scheduleRetry('verifying', 'proceed', unconfirmedProceed.tab.id, tries, `Verifying "${proceedMessage}"...`, {
+            expectedMessage: proceedMessage,
+            beforeUserMessages: unconfirmedProceed.res.beforeUserMessages,
+            repeatedSameMessage: unconfirmedProceed.res.repeatedSameMessage
+        });
+        await logEvent(p, { tabId: unconfirmedProceed.tab.id, title: unconfirmedProceed.tab.title || meta.name, url: unconfirmedProceed.tab.url, debug: unconfirmedProceed.res.debug, code: 'WAITING', detail: `Clicked Send for "${proceedMessage}"; verifying delivery in 30s.` });
         return { action: 'proceed', status: 'verifying', tabId: unconfirmedProceed.tab.id };
     }
     if (firstProceedRetry) {
@@ -975,23 +994,27 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
 
     // Step 3: No queued messages and no paused chats waiting -> send "hi" in an existing open tab (never open a new tab).
     let pingTab = null;
-    if (continuingCycle && existing?.action === 'ping' && Number.isInteger(existing.targetTabId)) {
+    const stickyBroken = continuingCycle && existing?.action === 'ping' && existing?.reloadedOnce && (existing?.tries || 0) >= 3;
+    if (continuingCycle && !stickyBroken && existing?.action === 'ping' && Number.isInteger(existing.targetTabId)) {
         const candidate = await chrome.tabs.get(existing.targetTabId).catch(() => null);
         if (candidate && isPlatformUrl(candidate.url, p)) pingTab = candidate;
     }
-    if (!pingTab && Number.isInteger(pingTabId)) {
+    if (!pingTab && !stickyBroken && Number.isInteger(pingTabId)) {
         const candidate = await chrome.tabs.get(pingTabId).catch(() => null);
         if (candidate && isPlatformUrl(candidate.url, p)) pingTab = candidate;
     }
     if (!pingTab) {
+        const brokenId = stickyBroken ? existing.targetTabId : null;
         const healthyScan =
+            scans.find(({ tab, res }) => tab.id !== brokenId && !tab.discarded && res.code === 'NOT_RATE_LIMITED' && !res.composerDisabled) ||
+            scans.find(({ tab, res }) => tab.id !== brokenId && res.code === 'NOT_RATE_LIMITED' && !res.composerDisabled) ||
             scans.find(({ tab, res }) => !tab.discarded && res.code === 'NOT_RATE_LIMITED' && !res.composerDisabled) ||
             scans.find(({ res }) => res.code === 'NOT_RATE_LIMITED' && !res.composerDisabled) ||
             scans.find(({ tab, res }) => !tab.discarded && res.code === 'NOT_RATE_LIMITED') ||
             scans.find(({ res }) => res.code === 'NOT_RATE_LIMITED') ||
             scans.find(({ tab, res }) => !tab.discarded && !['BUSY', 'ERROR', 'PERMISSION_REQUIRED', 'TIMEOUT'].includes(res.code));
         if (healthyScan) pingTab = healthyScan.tab;
-        else if (tabs.length) pingTab = tabs.find(t => !t.discarded) || tabs[0];
+        else if (tabs.length) pingTab = tabs.find(t => t.id !== brokenId && !t.discarded) || tabs.find(t => !t.discarded) || tabs[0];
     }
     if (!pingTab) {
         await logEvent(p, { code: 'BLOCKED', title: '5h Reset', detail: `No open ${meta.name} tab found to send "${pingMessage}". Keep an existing ${meta.name} tab open.` });
@@ -1007,7 +1030,11 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
     }
     if (pingRes.sendClicked || pingRes.code === 'SEND_NOT_ACCEPTED') {
         const tries = (existing?.tries || 0) + 1;
-        await scheduleRetry('verifying', 'ping', pingTab.id, tries, `Verifying "${pingMessage}"...`, { expectedMessage: pingMessage });
+        await scheduleRetry('verifying', 'ping', pingTab.id, tries, `Verifying "${pingMessage}"...`, {
+            expectedMessage: pingMessage,
+            beforeUserMessages: pingRes.beforeUserMessages,
+            repeatedSameMessage: pingRes.repeatedSameMessage
+        });
         await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, debug: pingRes.debug, code: 'WAITING', detail: `Clicked Send for "${pingMessage}"; verifying delivery in 30s.` });
         return { action: 'ping', status: 'verifying', tabId: pingTab.id };
     }
@@ -1086,8 +1113,16 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
     return (async () => {
         const reply = (code, detail = '', extra = {}) => ({ code, detail, ...extra });
         const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-        const visible = el => !!el && !!el.getClientRects?.().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        const visible = el => {
+            if (!el || el.hidden || !el.getClientRects?.().length) return false;
+            const style = getComputedStyle(el);
+            if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') return false;
+            const rect = el.getBoundingClientRect?.();
+            if (rect && rect.width === 0 && rect.height === 0) return false;
+            return true;
+        };
         const norm = text => String(text || '').replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').replace(/\u200b/g, '').trim();
+        const sameText = (a, b) => norm(a).replace(/\n{2,}/g, '\n') === norm(b).replace(/\n{2,}/g, '\n');
         const label = el => norm(`${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('title') || ''} ${el.innerText || el.textContent || ''}`).replace(/\s+/g, ' ');
         const parentOf = el => el?.parentElement || el?.parent || el?.getRootNode?.()?.host || null;
 
@@ -1461,17 +1496,17 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         const userMessageMatches = (node, wantedText) => {
             const wanted = norm(wantedText);
             if (!wanted || !node) return false;
-            if (extractUserText(node) === wanted) return true;
+            if (sameText(extractUserText(node), wanted)) return true;
             const full = norm(node.innerText || node.textContent || '').replace(/^(?:you said:|אתה אמרת:)\s*/i, '').trim();
-            if (full === wanted) return true;
+            if (sameText(full, wanted)) return true;
             return full.split('\n').map(l => l.trim()).filter(Boolean).includes(wanted);
         };
 
         if (mode === 'verify') {
             const users = getUserNodes();
             const lastUser = users.at(-1);
-            if (userMessageMatches(lastUser, message)) return reply('DELIVERY_CONFIRMED', 'Last user message matches');
-            return reply('DELIVERY_UNCONFIRMED', `Last user message did not match (${users.length} user messages on page)`, { debug: buildDebugInfo('DELIVERY_UNCONFIRMED') });
+            if (userMessageMatches(lastUser, message)) return reply('DELIVERY_CONFIRMED', 'Last user message matches', { userMessageCount: users.length });
+            return reply('DELIVERY_UNCONFIRMED', `Last user message did not match (${users.length} user messages on page)`, { userMessageCount: users.length, debug: buildDebugInfo('DELIVERY_UNCONFIRMED') });
         }
 
         if (mode === 'rate_limit_check') {
@@ -1555,9 +1590,9 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             selectAll();
             let inserted = false;
             try { inserted = !!document.execCommand?.('insertText', false, message); } catch { inserted = false; }
-            if (!inserted || norm(read()) !== norm(message)) {
+            if (!inserted || !sameText(read(), message)) {
                 try { selectAll(); dispatchInputEvent(input, 'beforeinput'); } catch { /* ignore */ }
-                inserted = norm(read()) === norm(message);
+                inserted = sameText(read(), message);
             }
             if (!inserted) {
                 try {
@@ -1566,7 +1601,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                         const dt = new DataTransfer();
                         dt.setData('text/plain', message);
                         input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt }));
-                        inserted = norm(read()) === norm(message);
+                        inserted = sameText(read(), message);
                     }
                 } catch { /* ignore */ }
             }
@@ -1580,13 +1615,13 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                     input.textContent = message;
                 }
                 dispatchInputEvent(input, 'input');
-                inserted = norm(read()) === norm(message);
+                inserted = sameText(read(), message);
             }
             if (!inserted) return reply('WRITE_FAILED', 'Editor rejected inserted text');
         }
-        if (norm(read()) !== norm(message)) return reply('WRITE_MISMATCH', 'Text in editor did not match target message');
+        if (!sameText(read(), message)) return reply('WRITE_MISMATCH', 'Text in editor did not match target message', { debug: buildDebugInfo('WRITE_MISMATCH', { draftPreview: read() }) });
         await sleep(500);
-        if (norm(read()) !== norm(message)) return reply('WRITE_MISMATCH', 'Editor modified text before send');
+        if (!sameText(read(), message)) return reply('WRITE_MISMATCH', 'Editor modified text before send', { debug: buildDebugInfo('WRITE_MISMATCH', { draftPreview: read() }) });
         if (isGenerating()) return reply('BUSY', 'Assistant started generating before send');
 
         const EXCLUDED_BTN_RE = /\b(?:stop|cancel|abort|feedback|report|share|export|copy|attach|upload|mic|microphone|voice|record|menu|settings|close|dismiss|help|expand|collapse|pin|unpin|delete|remove|edit)\b|עצור|משוב/i;
@@ -1647,7 +1682,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         const beforeAssistantMessages = getAssistantCount();
         const prevLastUserText = extractUserText(beforeUserNodes.at(-1));
         const wanted = norm(message);
-        const repeatedSameMessage = prevLastUserText === wanted;
+        const repeatedSameMessage = sameText(prevLastUserText, wanted);
         const readLive = () => {
             const live = findComposer() || input;
             return 'value' in live ? String(live.value) : String(live.innerText || live.textContent || '');
@@ -1669,7 +1704,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         if (send) send.click();
         else pressEnter();
 
-        const evidence = { sendClicked: usedButton };
+        const evidence = { sendClicked: usedButton, beforeUserMessages, repeatedSameMessage };
         let emptyComposerPolls = 0;
         let enterRetried = !usedButton;
         const maxPolls = usedButton ? 25 : 10;
@@ -1694,7 +1729,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             if (emptyComposerPolls >= 4) {
                 return reply('SENT', 'Composer cleared after submit', { sendClicked: true });
             }
-            if (!enterRetried && i === 5 && liveDraft === wanted && users.length === beforeUserMessages && assistantsCount === beforeAssistantMessages && !generating && location.href === originalLocation) {
+            if (!enterRetried && i === 5 && sameText(liveDraft, wanted) && users.length === beforeUserMessages && assistantsCount === beforeAssistantMessages && !generating && location.href === originalLocation) {
                 enterRetried = true;
                 pressEnter();
             }

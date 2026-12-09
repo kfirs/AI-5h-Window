@@ -61,24 +61,23 @@ export function parseClockTargetMs(clockStr, now = Date.now()) {
 export function parseRateLimitResetAt(text, now = Date.now()) {
     if (typeof text !== 'string' || !text.trim()) return null;
     const cleaned = text.replace(/\s+/g, ' ').trim();
-    const rel = cleaned.match(/\bin\s+(?:(\d{1,2})\s*(?:hours?|hrs?|h))?(?:\s*(?:and|,)?\s*(\d{1,3})\s*(?:minutes?|mins?|m))?\b/i);
-    if (rel && (rel[1] || rel[2])) {
-        const deltaMs = (Number(rel[1] || 0) * 60 + Number(rel[2] || 0)) * MINUTE_MS;
+    const rel = cleaned.match(/\bin\s+(?:(\d{1,2})\s*(?:hours?|hrs?|h)(?:\s*(?:and|,)?\s*(\d{1,3})\s*(?:minutes?|mins?|m))?|(\d{1,3})\s*(?:minutes?|mins?|m))\b/i);
+    if (rel) {
+        const deltaMs = (Number(rel[1] || 0) * 60 + Number(rel[2] || rel[3] || 0)) * MINUTE_MS;
         if (deltaMs > 0 && deltaMs <= 12 * 60 * MINUTE_MS) return now + deltaMs;
     }
-    const clock = cleaned.match(/(?:resets?(?:\s+(?:at|after))?|after|at|until)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i);
-    if (clock) {
+    for (const clock of cleaned.matchAll(/(?:(?:resets?|refresh(?:es)?)(?:\s+(?:at|after))?|after|at|until)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/gi)) {
         let hour = Number(clock[1]);
         const minute = Number(clock[2] || 0);
         const meridiem = clock[3]?.toLowerCase() || '';
-        if (!clock[2] && !meridiem) return null;
-        if (minute < 0 || minute > 59) return null;
+        if (!clock[2] && !meridiem) continue;
+        if (minute < 0 || minute > 59) continue;
         if (meridiem) {
-            if (hour < 1 || hour > 12) return null;
+            if (hour < 1 || hour > 12) continue;
             if (meridiem === 'pm' && hour < 12) hour += 12;
             if (meridiem === 'am' && hour === 12) hour = 0;
         } else if (hour < 0 || hour > 23) {
-            return null;
+            continue;
         }
         const candidate = new Date(now);
         candidate.setSeconds(0, 0);

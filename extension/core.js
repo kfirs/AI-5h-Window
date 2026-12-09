@@ -110,33 +110,32 @@ export function isWindowResetDue(monitor, now = Date.now()) {
 export function parseRateLimitResetAt(bannerText, now = Date.now()) {
     if (typeof bannerText !== 'string' || !bannerText.trim()) return null;
     const text = bannerText.replace(/\s+/g, ' ').trim();
-    const relEn = text.match(/\bin\s+(?:(\d{1,2})\s*(?:hours?|hrs?|h))?(?:\s*(?:and|,)?\s*(\d{1,3})\s*(?:minutes?|mins?|m))?\b/i);
-    if (relEn && (relEn[1] || relEn[2])) {
+    const relEn = text.match(/\bin\s+(?:(\d{1,2})\s*(?:hours?|hrs?|h)(?:\s*(?:and|,)?\s*(\d{1,3})\s*(?:minutes?|mins?|m))?|(\d{1,3})\s*(?:minutes?|mins?|m))\b/i);
+    if (relEn) {
         const hours = Number(relEn[1] || 0);
-        const mins = Number(relEn[2] || 0);
+        const mins = Number(relEn[2] || relEn[3] || 0);
         const deltaMs = (hours * 60 + mins) * MINUTE_MS;
         if (deltaMs > 0 && deltaMs <= 12 * 60 * MINUTE_MS) return now + deltaMs;
     }
-    const relHe = text.match(/בעוד\s+(?:(\d{1,2})\s*(?:שעות|שעה))?(?:\s*ו?-?\s*(\d{1,3})\s*(?:דקות|דקה))?/);
-    if (relHe && (relHe[1] || relHe[2])) {
+    const relHe = text.match(/בעוד\s+(?:(\d{1,2})\s*(?:שעות|שעה)(?:\s*ו?-?\s*(\d{1,3})\s*(?:דקות|דקה))?|(\d{1,3})\s*(?:דקות|דקה))/);
+    if (relHe) {
         const hours = Number(relHe[1] || 0);
-        const mins = Number(relHe[2] || 0);
+        const mins = Number(relHe[2] || relHe[3] || 0);
         const deltaMs = (hours * 60 + mins) * MINUTE_MS;
         if (deltaMs > 0 && deltaMs <= 12 * 60 * MINUTE_MS) return now + deltaMs;
     }
-    const clock = text.match(/(?:(?:resets?|refresh(?:es)?)(?:\s+(?:at|after))?|after|at|until|בשעה|אחרי|לאחר)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i);
-    if (clock) {
+    for (const clock of text.matchAll(/(?:(?:resets?|refresh(?:es)?)(?:\s+(?:at|after))?|after|at|until|בשעה|אחרי|לאחר)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/gi)) {
         let hour = Number(clock[1]);
         const minute = Number(clock[2] || 0);
         const meridiem = clock[3]?.toLowerCase() || '';
-        if (!clock[2] && !meridiem) return null;
-        if (minute < 0 || minute > 59) return null;
+        if (!clock[2] && !meridiem) continue;
+        if (minute < 0 || minute > 59) continue;
         if (meridiem) {
-            if (hour < 1 || hour > 12) return null;
+            if (hour < 1 || hour > 12) continue;
             if (meridiem === 'pm' && hour < 12) hour += 12;
             if (meridiem === 'am' && hour === 12) hour = 0;
         } else if (hour < 0 || hour > 23) {
-            return null;
+            continue;
         }
         const candidate = new Date(now);
         candidate.setSeconds(0, 0);

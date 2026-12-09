@@ -316,3 +316,49 @@ test('ChatGPT detects plain Tailwind rate-limit banner above <form> while ignori
     assert.equal(limited.code, 'RATE_LIMITED');
     assert.match(limited.bannerText, /usage cap.*19:30/i);
 });
+
+test('Multi-line prompts tolerate ProseMirror double newlines and 0x0 stop buttons do not trigger BUSY', async () => {
+    const root = new FakeEl('body');
+    const main = root.append(new FakeEl('main'));
+    // Zero-size collapsed stop button left in DOM should NOT be considered visible
+    const ghostStop = main.append(new FakeEl('button', { 'data-testid': 'stop-button', 'aria-label': 'Stop generating' }));
+    ghostStop.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+
+    const form = main.append(new FakeEl('form', { 'data-chatgpt-composer': 'true' }));
+    const editor = form.append(new FakeEl('div', { id: 'prompt-textarea', contenteditable: 'true' }));
+    const sendBtn = form.append(new FakeEl('button', { 'data-testid': 'send-button', 'aria-label': 'Send prompt' }));
+
+    // Simulate ProseMirror turning "Line 1\nLine 2" into two <p> tags whose innerText is "Line 1\n\nLine 2"
+    const doc = {
+        querySelectorAll: s => root.querySelectorAll(s),
+        querySelector: s => root.querySelector(s),
+        createRange: () => ({ selectNodeContents() {} }),
+        execCommand: (_cmd, _ui, text) => {
+            const expanded = text.replace(/\n/g, '\n\n');
+            editor.textContent = expanded;
+            editor.innerText = expanded;
+            return true;
+        }
+    };
+    sendBtn.addEventListener('click', () => {
+        editor.textContent = '';
+        editor.innerText = '';
+        main.append(new FakeEl('div', { 'data-message-author-role': 'user' }, 'Line 1\n\nLine 2'));
+    });
+
+    const ctx = vm.createContext({
+        document: doc,
+        window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+        location: { href: 'https://chatgpt.com/c/multi', hostname: 'chatgpt.com', pathname: '/c/multi' },
+        getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+        HTMLTextAreaElement: class {},
+        HTMLInputElement: class {},
+        InputEvent: class { constructor(t) { this.type = t; } },
+        Event: class { constructor(t) { this.type = t; } },
+        setTimeout: fn => fn(),
+        Date, innerWidth: 1200, innerHeight: 800
+    });
+    const fn = vm.runInContext(`(${actSource})`, ctx);
+    const res = await fn('Line 1\nLine 2', 'queued', 'chatgpt');
+    assert.equal(res.code, 'SENT');
+});

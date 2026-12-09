@@ -42,6 +42,8 @@ test('parseRateLimitResetAt parses ChatGPT, Claude, and Gemini banner formats', 
     assert.equal(parseRateLimitResetAt('5-hour limit reached - resets 3:45 PM', base), new Date(2026, 4, 10, 15, 45, 0, 0).getTime());
     assert.equal(parseRateLimitResetAt("You've hit your session limit · resets 2pm", base), new Date(2026, 4, 10, 14, 0, 0, 0).getTime());
     assert.equal(parseRateLimitResetAt('Quota refreshes at 5:15 PM', base), new Date(2026, 4, 10, 17, 15, 0, 0).getTime());
+    assert.equal(parseRateLimitResetAt("You've reached the limit in this conversation. Try again in 2 hours and 15 minutes.", base), base + 135 * MINUTE_MS);
+    assert.equal(parseRateLimitResetAt('Look at 2 models. Limit resets at 4:30 PM.', base), new Date(2026, 4, 10, 16, 30, 0, 0).getTime());
     assert.equal(parseRateLimitResetAt('Please try again after 15:30', base), new Date(2026, 4, 10, 15, 30, 0, 0).getTime());
     assert.equal(parseRateLimitResetAt('No time mentioned here', base), null);
 });

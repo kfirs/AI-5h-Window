@@ -12,7 +12,8 @@ function runCommand(bin, args, opts = {}) {
         const child = spawn(bin, args, {
             cwd: opts.cwd || process.cwd(),
             stdio: ['ignore', 'pipe', 'pipe'],
-            shell: process.platform === 'win32'
+            shell: process.platform === 'win32',
+            windowsHide: true
         });
         let stdout = '';
         let stderr = '';

@@ -26,6 +26,7 @@ test('parses durations, 24h clock times, and Claude/Codex rate-limit reset strin
 
     assert.equal(isRateLimitedOutput("You've hit your session limit · resets 4:30 PM"), true);
     assert.equal(parseRateLimitResetAt("You've hit your session limit · resets 4:30 PM", noon), new Date(2026, 4, 10, 16, 30, 0, 0).getTime());
+    assert.equal(parseRateLimitResetAt('Limit reached in this session. Try again in 45 minutes.', noon), noon + 45 * MINUTE_MS);
     assert.equal(isTmuxBusy('Thinking...\n(esc to interrupt)'), true);
     assert.equal(isTmuxBusy('Done!\n> '), false);
 
