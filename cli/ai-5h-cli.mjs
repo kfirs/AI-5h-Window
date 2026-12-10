@@ -30,12 +30,17 @@ function parseArgs(argv) {
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i];
         if (a.startsWith('--')) {
-            const key = a.slice(2);
+            const raw = a.slice(2);
+            const eq = raw.indexOf('=');
+            if (eq >= 0) {
+                flags[raw.slice(0, eq)] = raw.slice(eq + 1);
+                continue;
+            }
             const next = argv[i + 1];
             if (!next || next.startsWith('--')) {
-                flags[key] = true;
+                flags[raw] = true;
             } else {
-                flags[key] = next;
+                flags[raw] = next;
                 i++;
             }
         } else {

@@ -8,11 +8,13 @@ export const DEFAULT_STATE_DIR = path.join(os.homedir(), '.ai-5h-cli');
 
 const RATE_LIMIT_PATTERNS = [
     /you(?:'ve|\s+have)\s+hit\s+(?:your|the)\s+(?:session|usage|message|rate|5[- ]?hour)\s+limit/i,
-    /you(?:'ve|\s+have)\s+reached\s+(?:your|our|the)\s+[^.\n]{0,60}limit/i,
-    /5[- ]?hour\s+limit\s+reached/i,
-    /usage\s+(?:cap|limit)\s+reached|rate\s+limit\s+(?:reached|exceeded)|session\s+limit\s+reached/i,
-    /limit\s+(?:will\s+)?resets?\s+(?:after|at|in|\d)/i,
-    /too\s+many\s+requests\s+in\s+\d+\s+hour/i
+    /you(?:'ve|\s+have)\s+reached\s+(?:your|our|the)\s+[^.\n]{0,60}(?:limit|quota|cap)/i,
+    /5[- ]?h(?:our)?\s+(?:limit|quota|cap)\s+(?:reached|exceeded|exhausted|hit)/i,
+    /(?:usage|rate|session|message|quota)\s+(?:cap|limit)\s+(?:reached|exceeded|exhausted|hit)|quota\s+(?:reached|exceeded|exhausted)/i,
+    /\b(?:no|0)\s+(?:free\s+|pro\s+|plus\s+)?(?:messages|requests|prompts)\s+(?:remaining|left)\b/i,
+    /resource\s+has\s+been\s+exhausted|resource[-_ ]exhausted\b/i,
+    /(?:limit|quota|cap)\s+(?:will\s+)?(?:resets?|refresh(?:es)?)\s+(?:after|at|in|today|tomorrow|\d)/i,
+    /too\s+many\s+(?:requests|messages)\b/i
 ];
 
 const TMUX_BUSY_PATTERNS = [
@@ -66,7 +68,7 @@ export function parseRateLimitResetAt(text, now = Date.now()) {
         const deltaMs = (Number(rel[1] || 0) * 60 + Number(rel[2] || rel[3] || 0)) * MINUTE_MS;
         if (deltaMs > 0 && deltaMs <= 12 * 60 * MINUTE_MS) return now + deltaMs;
     }
-    for (const clock of cleaned.matchAll(/(?:(?:resets?|refresh(?:es)?)(?:\s+(?:at|after))?|after|at|until)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/gi)) {
+    for (const clock of cleaned.matchAll(/(?:(?:resets?|refresh(?:es)?)(?:\s+(?:today|tomorrow))?(?:[,\s]+(?:at|after))?|after|at|until)[,\s]+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/gi)) {
         let hour = Number(clock[1]);
         const minute = Number(clock[2] || 0);
         const meridiem = clock[3]?.toLowerCase() || '';
@@ -168,15 +170,30 @@ export async function executeResetCycle({
         if (!tmuxTarget) throw new Error('--tmux <session:pane> is required in tmux mode.');
         const capture = await runCommand('tmux', ['capture-pane', '-p', '-S', '-80', '-t', tmuxTarget], {});
         const paneText = `${capture.stdout || ''}\n${capture.stderr || ''}`;
-        const pausedOnLimit = isRateLimitedOutput(paneText);
+        const recentTail = (txt, lineCount = 20) => String(txt || '').split('\n').filter(l => l.trim()).slice(-lineCount).join('\n');
+        const outputAfterPrompt = (txt, promptText) => {
+            const lines = String(txt || '').split('\n');
+            const needle = String(promptText || '').split('\n')[0].trim().slice(0, 32);
+            if (needle) {
+                for (let i = lines.length - 1; i >= 0; i--) {
+                    if (lines[i].includes(needle)) return lines.slice(i + 1).join('\n');
+                }
+            }
+            return recentTail(txt, 12);
+        };
+        const pausedOnLimit = !isTmuxBusy(paneText) && isRateLimitedOutput(recentTail(paneText, 20));
 
-        const waitUntilIdle = async (maxPolls = 40) => {
+        const waitUntilIdle = async (lastSentPrompt = null, maxPolls = 40) => {
             for (let i = 0; i < maxPolls; i++) {
                 const snap = await runCommand('tmux', ['capture-pane', '-p', '-S', '-40', '-t', tmuxTarget], {});
                 const txt = `${snap.stdout || ''}\n${snap.stderr || ''}`;
-                if (isRateLimitedOutput(txt)) return { rateLimited: true, text: txt };
-                if (!isTmuxBusy(txt)) return { rateLimited: false, text: txt };
-                await sleep(3000);
+                if (isTmuxBusy(txt)) {
+                    await sleep(3000);
+                    continue;
+                }
+                const postText = lastSentPrompt ? outputAfterPrompt(txt, lastSentPrompt) : recentTail(txt, 16);
+                if (isRateLimitedOutput(postText)) return { rateLimited: true, text: postText };
+                return { rateLimited: false, text: txt };
             }
             return { rateLimited: false, timedOut: true };
         };
@@ -193,10 +210,16 @@ export async function executeResetCycle({
 
         if (queue.length > 0) {
             let sent = 0;
+            let lastSentPrompt = null;
             const remaining = [...queue];
             while (remaining.length > 0) {
                 const item = remaining[0];
-                const state = await waitUntilIdle();
+                const state = await waitUntilIdle(lastSentPrompt);
+                if (state.timedOut) {
+                    log(`tmux pane ${tmuxTarget} stayed busy; keeping ${remaining.length} message(s) in queue.`);
+                    writeQueue(remaining, platform, stateDir);
+                    return { action: 'queued', sentCount: sent, remainingCount: remaining.length, busyTimeout: true };
+                }
                 if (state.rateLimited && sent > 0) {
                     const resetAt = parseRateLimitResetAt(state.text, now());
                     log(`Hit rate limit mid-queue; ${remaining.length} message(s) saved for next 5h reset.`);
@@ -204,6 +227,7 @@ export async function executeResetCycle({
                     return { action: 'queued', sentCount: sent, remainingCount: remaining.length, hitRateLimit: true, suggestedResetAt: resetAt };
                 }
                 await sendToTmux(item.text);
+                lastSentPrompt = item.text;
                 remaining.shift();
                 sent++;
                 writeQueue(remaining, platform, stateDir);

@@ -334,3 +334,65 @@ test('Queued messages for 2 tabs survive browser restart (new tab IDs matched by
     assert.ok(stub.histories.some(h => h.tabId === 701 && h.message === 'Task for Tab B'));
     assert.equal((await call({ type: 'GET_STATUS', platform: 'chatgpt', windowId: 101 })).messageQueue.length, 0);
 }));
+
+test('Paused rate-limited session survives browser restart (new tab ID + cleared banner) and sends "proceed" instead of "hi"', () => withClock(async clock => {
+    const stub = mockChrome({
+        101: [
+            { id: 80, windowId: 101, title: 'Mid-Session Work', url: 'https://chatgpt.com/c/mid-work', status: 'complete' }
+        ]
+    });
+    await import('../background.js?v3-rl-restart-rebind');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    await call({ type: 'START', platform: 'chatgpt', settings: { windowMinutes: 300, autoSyncFromBanner: false } });
+    stub.scanReplies.set(80, { code: 'RATE_LIMITED', rateLimited: true, bannerText: '5-hour limit reached', userMessageCount: 4 });
+    await call({ type: 'SCAN_NOW', platform: 'chatgpt' });
+
+    // Browser restarts: Chrome restores the tab with new tabId 800, and the ephemeral error banner is gone after reload!
+    stub.tabSets[101] = [
+        { id: 800, windowId: 101, title: 'Mid-Session Work', url: 'https://chatgpt.com/c/mid-work', status: 'complete' }
+    ];
+    stub.scanReplies.set(800, { code: 'NOT_RATE_LIMITED', rateLimited: false, userMessageCount: 4 });
+
+    // GET_STATUS immediately rebinds the paused state to tab 800
+    const statusAfterRestart = await call({ type: 'GET_STATUS', platform: 'chatgpt', windowId: 101 });
+    assert.equal(statusAfterRestart.monitor.rateLimitedTabs.length, 1);
+    assert.equal(statusAfterRestart.monitor.rateLimitedTabs[0].tabId, 800);
+
+    // Passive scan before reset preserves the paused session because userMessageCount (4) did not advance
+    await call({ type: 'SCAN_NOW', platform: 'chatgpt' });
+
+    // At 5h reset, sends "proceed" (NOT "hi"!) to tab 800
+    clock.setMinutes(300);
+    await stub.alarm('chatgpt');
+    assert.deepEqual(stub.histories.filter(h => h.type === 'proceed').map(x => [x.tabId, x.message]), [[800, 'proceed']]);
+    assert.equal(stub.histories.filter(h => h.type === 'ping').length, 0);
+}));
+
+test('"+ New chat" queued message preserves createdTabId across NO_COMPOSER retries and verifying without spawning duplicate tabs', () => withClock(async clock => {
+    const stub = mockChrome({ 101: [] });
+    await import('../background.js?v3-newchat-created-id');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    await call({ type: 'START', platform: 'claude', settings: { windowMinutes: 300 } });
+    await call({ type: 'ADD_QUEUED_MESSAGE', platform: 'claude', windowId: 101, targetTabId: null, text: 'Fresh Claude task' });
+
+    // Newly created tab (id 101) takes 1 retry to hydrate (NO_COMPOSER first, then SEND_NOT_ACCEPTED -> verifying, then DELIVERY_CONFIRMED)
+    let attempts = 0;
+    stub.pingReplies.set(101, () => {
+        attempts++;
+        if (attempts === 1) return { code: 'NO_COMPOSER', detail: 'Hydrating SPA' };
+        return { code: 'SEND_NOT_ACCEPTED', sendClicked: true, beforeUserMessages: 0, repeatedSameMessage: false };
+    });
+
+    clock.setMinutes(300);
+    await stub.alarm('claude');
+    clock.setMinutes(301);
+    await stub.alarm('claude');
+    clock.setMinutes(302);
+    await stub.alarm('claude');
+
+    // Only ONE new tab was created across retry + verify, and queue drained cleanly!
+    assert.equal(stub.histories.filter(h => h.type === 'create').length, 1);
+    assert.equal((await call({ type: 'GET_STATUS', platform: 'claude', windowId: 101 })).messageQueue.length, 0);
+}));

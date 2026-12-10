@@ -44,15 +44,23 @@ test('parseRateLimitResetAt parses ChatGPT, Claude, and Gemini banner formats', 
     assert.equal(parseRateLimitResetAt('Quota refreshes at 5:15 PM', base), new Date(2026, 4, 10, 17, 15, 0, 0).getTime());
     assert.equal(parseRateLimitResetAt("You've reached the limit in this conversation. Try again in 2 hours and 15 minutes.", base), base + 135 * MINUTE_MS);
     assert.equal(parseRateLimitResetAt('Look at 2 models. Limit resets at 4:30 PM.', base), new Date(2026, 4, 10, 16, 30, 0, 0).getTime());
+    assert.equal(parseRateLimitResetAt('5-hour limit reached · resets today 4:30 PM', base), new Date(2026, 4, 10, 16, 30, 0, 0).getTime());
+    const lateEvening = new Date(2026, 4, 10, 21, 0, 0, 0).getTime();
+    assert.equal(parseRateLimitResetAt('You hit your limit — resets tomorrow, 12:30 AM', lateEvening), new Date(2026, 4, 11, 0, 30, 0, 0).getTime());
     assert.equal(parseRateLimitResetAt('Please try again after 15:30', base), new Date(2026, 4, 10, 15, 30, 0, 0).getTime());
     assert.equal(parseRateLimitResetAt('No time mentioned here', base), null);
 });
 
-test('settings normalization, reset due check, applySettings, and injection args work safely', () => {
+test('settings normalization, reset due check, stale cycle expiry, applySettings, and injection args work safely', () => {
     assert.deepEqual(normalizeSettings(), DEFAULT_SETTINGS);
     assert.equal(isWindowResetDue({ running: true, nextResetAt: 1000 }, 1000), true);
     assert.equal(isWindowResetDue({ running: false, nextResetAt: 1000 }, 2000), false);
     assert.equal(isWindowResetDue({ running: false, cycle: { status: 'verifying', retryAt: 1500 } }, 1500), true);
+    // Stale manual retry (>15m old after sleep) must NOT fire when monitor is stopped
+    assert.equal(isWindowResetDue({
+        running: false,
+        cycle: { status: 'verifying', startedAt: 1000, retryAt: 2000 }
+    }, 1000 + 20 * MINUTE_MS), false);
 
     const unchanged = applySettings({ running: true, nextResetAt: 5000, settings: DEFAULT_SETTINGS }, { ...DEFAULT_SETTINGS, pingMessage: 'ping' }, 1000);
     assert.equal(unchanged.timerUpdated, false);

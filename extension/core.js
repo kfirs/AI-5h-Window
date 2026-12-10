@@ -97,9 +97,19 @@ export function normalizeSettings(raw = {}) {
     };
 }
 
+export const MAX_CYCLE_AGE_MS = 15 * MINUTE_MS;
+
+export function isCycleActive(cycle, now = Date.now()) {
+    if (!cycle || !['running', 'retrying', 'verifying'].includes(cycle.status)) return false;
+    if (Number.isFinite(cycle.startedAt) && now - cycle.startedAt >= MAX_CYCLE_AGE_MS) return false;
+    return true;
+}
+
 export function isWindowResetDue(monitor, now = Date.now()) {
     const cycle = monitor?.cycle;
-    if (cycle?.status === 'retrying' || cycle?.status === 'verifying') return now >= (cycle.retryAt || 0);
+    if ((cycle?.status === 'retrying' || cycle?.status === 'verifying') && isCycleActive(cycle, now)) {
+        return now >= (cycle.retryAt || 0);
+    }
     if (!monitor?.running) return false;
     return Number.isFinite(monitor.nextResetAt) && now >= monitor.nextResetAt;
 }
@@ -124,7 +134,7 @@ export function parseRateLimitResetAt(bannerText, now = Date.now()) {
         const deltaMs = (hours * 60 + mins) * MINUTE_MS;
         if (deltaMs > 0 && deltaMs <= 12 * 60 * MINUTE_MS) return now + deltaMs;
     }
-    for (const clock of text.matchAll(/(?:(?:resets?|refresh(?:es)?)(?:\s+(?:at|after))?|after|at|until|בשעה|אחרי|לאחר)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/gi)) {
+    for (const clock of text.matchAll(/(?:(?:resets?|refresh(?:es)?)(?:\s+(?:today|tomorrow))?(?:[,\s]+(?:at|after))?|after|at|until|בשעה|אחרי|לאחר)[,\s]+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/gi)) {
         let hour = Number(clock[1]);
         const minute = Number(clock[2] || 0);
         const meridiem = clock[3]?.toLowerCase() || '';

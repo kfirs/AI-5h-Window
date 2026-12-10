@@ -113,4 +113,28 @@ test('Option B (tmux): sends "proceed" when pane shows session limit and "hi" wh
     });
     assert.equal(r2.action, 'ping');
     assert.ok(tmuxCalls.some(c => c.includes('send-keys') && c.includes('hi')));
+
+    // Queued messages in tmux: old rate-limit banner still in scrollback BEFORE Task 1 must NOT abort Task 2!
+    enqueuePrompt({ text: 'Task 1 refactor', platform: 'claude', dir, stateDir: dir });
+    enqueuePrompt({ text: 'Task 2 tests', platform: 'claude', dir, stateDir: dir });
+    paneOutput = "You've hit your session limit · resets 6:30 AM\n> ";
+    const r3 = await executeResetCycle({
+        platform: 'claude',
+        mode: 'tmux',
+        tmuxTarget: 'claude:0.0',
+        stateDir: dir,
+        runCommand: async (bin, args) => {
+            tmuxCalls.push([bin, ...args]);
+            if (args[0] === 'send-keys' && args.includes('-l')) {
+                const sentTxt = args.at(-1);
+                paneOutput += `${sentTxt}\nCompleted ${sentTxt}!\n> `;
+            }
+            if (args[0] === 'capture-pane') return { code: 0, stdout: paneOutput, stderr: '' };
+            return { code: 0, stdout: '', stderr: '' };
+        },
+        sleep: async () => {}
+    });
+    assert.equal(r3.action, 'queued');
+    assert.equal(r3.sentCount, 2);
+    assert.equal(r3.remainingCount, 0);
 });

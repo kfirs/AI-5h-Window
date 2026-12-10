@@ -1,7 +1,7 @@
 import {
     ALARM_NAME, MINUTE_MS, PLATFORMS, PLATFORM_IDS, DEFAULT_SETTINGS,
     normalizePlatform, getPlatform, alarmNameForPlatform, platformFromAlarmName,
-    isPlatformUrl, normalizeSettings, isWindowResetDue, parseRateLimitResetAt,
+    isPlatformUrl, normalizeSettings, isCycleActive, isWindowResetDue, parseRateLimitResetAt,
     applySettings, tabInjectionArgs, runWithConcurrency, withTimeout
 } from './core.js';
 import { MAX_LOGS_PER_SCOPE, DISPLAY_LOG_LIMIT, logIndexKey, logEntryKey } from './logs.js';
@@ -147,7 +147,7 @@ async function cleanupPlatformAlarmIfIdle(platformId) {
     await serializeWrite(async () => {
         const state = await readAllState();
         const monitor = state.platformMonitors[p];
-        const manualPending = monitor?.cycle?.manual && ['retrying', 'verifying'].includes(monitor.cycle.status);
+        const manualPending = monitor?.cycle?.manual && ['retrying', 'verifying'].includes(monitor.cycle.status) && isCycleActive(monitor.cycle);
         if (monitor?.running || monitor?.queueDraining || manualPending) return;
         await chrome.alarms.clear(alarmNameForPlatform(p));
     });
@@ -170,6 +170,7 @@ async function startMonitor(platformId, rawSettings) {
             queueDraining: false,
             queueTabLastSentAt: {},
             pingTabId: Number.isInteger(prev?.pingTabId) ? prev.pingTabId : null,
+            pingTabUrl: prev?.pingTabUrl || null,
             rateLimitedTabs: prev?.rateLimitedTabs && typeof prev.rateLimitedTabs === 'object' ? prev.rateLimitedTabs : {},
             lastScanAt: 0,
             settings
@@ -189,8 +190,17 @@ async function stopMonitor(platformId) {
         const state = await readAllState();
         const monitor = { ...state.platformMonitors[p], running: false, cycle: null, queueDraining: false };
         const platformMonitors = { ...state.platformMonitors, [p]: monitor };
+        const prevQueue = state.platformQueues[p] || [];
+        const resetQueue = prevQueue.map(item => (
+            item.status === 'verifying'
+                ? item
+                : { ...item, tries: 0, busyTries: 0, awaitingUnlock: false }
+        ));
         await chrome.alarms.clear(alarmNameForPlatform(p));
-        await chrome.storage.local.set({ platformMonitors });
+        await chrome.storage.local.set({
+            platformMonitors,
+            platformQueues: { ...state.platformQueues, [p]: resetQueue }
+        });
         await updateBadge(platformMonitors);
         return { monitor };
     });
@@ -219,7 +229,63 @@ function normalizeTabUrlKey(url) {
     }
 }
 
-async function resolveLiveTab(platformId, tabId, fallbackUrl = null) {
+function isConversationUrl(url, platformId) {
+    try {
+        const u = new URL(url);
+        const host = u.hostname.toLowerCase();
+        const pathname = u.pathname.replace(/\/+$/, '');
+        if (platformId === 'claude') return /(?:^|\/)(?:chat|code)\/[^/]+/.test(pathname);
+        if (platformId === 'gemini') {
+            if (host === 'antigravity.google.com') return pathname.split('/').filter(Boolean).length >= 2;
+            return /(?:^|\/)(?:app|remote)\/[^/]+/.test(pathname) || /(?:^|\/)gem\/[^/]+\/[^/]+/.test(pathname);
+        }
+        return /(?:^|\/)c\/[^/]+/.test(pathname);
+    } catch {
+        return false;
+    }
+}
+
+function reconcileRateLimitedTabs(rawMap, liveTabs, platformId) {
+    const p = normalizePlatform(platformId);
+    const entries = Object.values(rawMap || {}).filter(entry => entry && typeof entry === 'object');
+    if (!entries.length || !liveTabs.length) return {};
+    const liveById = new Map(liveTabs.map(t => [t.id, t]));
+    const usedIds = new Set();
+    const next = {};
+    const unmatched = [];
+    for (const entry of entries) {
+        const direct = liveById.get(entry.tabId);
+        if (direct) {
+            usedIds.add(direct.id);
+            next[String(direct.id)] = {
+                ...entry,
+                tabId: direct.id,
+                title: direct.title || entry.title,
+                url: direct.url || entry.url
+            };
+        } else {
+            unmatched.push(entry);
+        }
+    }
+    for (const entry of unmatched) {
+        if (!entry.url || !isConversationUrl(entry.url, p)) continue;
+        const wantedKey = normalizeTabUrlKey(entry.url);
+        if (!wantedKey) continue;
+        const byUrl = liveTabs.find(t => !usedIds.has(t.id) && normalizeTabUrlKey(t.url) === wantedKey);
+        if (byUrl) {
+            usedIds.add(byUrl.id);
+            next[String(byUrl.id)] = {
+                ...entry,
+                tabId: byUrl.id,
+                title: byUrl.title || entry.title,
+                url: byUrl.url || entry.url
+            };
+        }
+    }
+    return next;
+}
+
+async function resolveLiveTab(platformId, tabId, fallbackUrl = null, excludedIds = null) {
     const p = normalizePlatform(platformId);
     if (Number.isInteger(tabId)) {
         const direct = await chrome.tabs.get(tabId).catch(() => null);
@@ -228,7 +294,7 @@ async function resolveLiveTab(platformId, tabId, fallbackUrl = null) {
     const wantedKey = normalizeTabUrlKey(fallbackUrl);
     if (wantedKey) {
         const tabs = await platformTabs(p);
-        const byUrl = tabs.find(t => normalizeTabUrlKey(t.url) === wantedKey);
+        const byUrl = tabs.find(t => (!excludedIds || !excludedIds.has(t.id)) && normalizeTabUrlKey(t.url) === wantedKey);
         if (byUrl) return byUrl;
     }
     return null;
@@ -269,6 +335,7 @@ async function setNextReset(platformId, { dueAt = null, remainingMinutes = null 
             nextResetAt: targetAt,
             scheduleReason: 'manual_sync',
             cycle: null,
+            queueDraining: false,
             pingTabId: Number.isInteger(prev.pingTabId) ? prev.pingTabId : null,
             pingTabUrl: prev.pingTabUrl || null,
             rateLimitedTabs: prev.rateLimitedTabs && typeof prev.rateLimitedTabs === 'object' ? prev.rateLimitedTabs : {},
@@ -384,8 +451,8 @@ async function getStatus(platformId, windowId, { includeLogs = true } = {}) {
         }))
         .sort((a, b) => (a.isCurrentWindow === b.isCurrentWindow ? 0 : a.isCurrentWindow ? -1 : 1) || (a.windowNumber - b.windowNumber) || (a.id - b.id));
     const liveIds = new Set(allTabs.map(t => t.id));
-    const rateLimitedTabs = Object.values(monitor.rateLimitedTabs || {})
-        .filter(entry => entry && liveIds.has(entry.tabId))
+    const reconciledRl = reconcileRateLimitedTabs(monitor.rateLimitedTabs, allTabs, p);
+    const rateLimitedTabs = Object.values(reconciledRl)
         .sort((a, b) => (a.detectedAt || 0) - (b.detectedAt || 0));
     const pingByUrl = !liveIds.has(monitor.pingTabId) && monitor.pingTabUrl
         ? allTabs.find(t => normalizeTabUrlKey(t.url) === normalizeTabUrlKey(monitor.pingTabUrl))
@@ -394,9 +461,10 @@ async function getStatus(platformId, windowId, { includeLogs = true } = {}) {
         ? monitor.pingTabId
         : (pingByUrl ? pingByUrl.id : null);
 
+    const now = Date.now();
     const platformSummaries = Object.fromEntries(PLATFORM_IDS.map(id => {
         const m = state.platformMonitors[id];
-        const active = (m.cycle && ['running', 'retrying', 'verifying'].includes(m.cycle.status)) || !!m.queueDraining;
+        const active = isCycleActive(m.cycle, now) || (!!m.queueDraining && (state.platformQueues[id] || []).length > 0);
         return [id, {
             running: !!m.running,
             active,
@@ -530,16 +598,12 @@ async function scanRateLimits(platformId, { logSummary = true, updateScanAt = fa
         return { tab, res };
     });
     const now = Date.now();
-    const liveIds = new Set(tabs.map(t => t.id));
     let bestResetAt = null;
     let pausedTabs = [];
     let syncedTo = null;
 
     await savePlatformMonitor(p, (current, state) => {
-        const nextRl = {};
-        for (const [id, entry] of Object.entries(current.rateLimitedTabs || {})) {
-            if (entry && liveIds.has(entry.tabId)) nextRl[id] = entry;
-        }
+        const nextRl = reconcileRateLimitedTabs(current.rateLimitedTabs, tabs, p);
         for (const { tab, res } of scans) {
             const key = String(tab.id);
             if (res.code === 'RATE_LIMITED') {
@@ -608,17 +672,6 @@ async function createNewChatTab(platformId, preferredWindowId) {
     return chrome.tabs.create(createOpts);
 }
 
-function isConversationUrl(url, platformId) {
-    try {
-        const pathname = new URL(url).pathname;
-        if (platformId === 'claude') return /(?:^|\/)(?:chat|code)\/[^/]+/.test(pathname);
-        if (platformId === 'gemini') return /(?:^|\/)(?:app|remote)\/[^/]+/.test(pathname);
-        return /(?:^|\/)c\/[^/]+/.test(pathname);
-    } catch {
-        return false;
-    }
-}
-
 async function drainMessageQueue(platformId, { isResetTrigger = false, manual = false } = {}) {
     const p = normalizePlatform(platformId);
     const state = await readAllState();
@@ -632,15 +685,29 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
     const settings = normalizeSettings(monitor.settings || state.platformSettings[p]);
     const lastSentMap = { ...(monitor.queueTabLastSentAt || {}) };
 
-    // Pick at most ONE head item per target tab (and one for 'new_chat') so messages
+    // Pick at most ONE head item per target tab / conversation URL (and one for 'new_chat') so messages
     // to the SAME tab are always sent strictly one-by-one, while different tabs/windows proceed independently.
     const heads = [];
     const seenTargets = new Set();
     for (const item of queue) {
-        const key = item.targetTabId !== null ? `tab:${item.targetTabId}` : 'new_chat';
-        if (seenTargets.has(key)) continue;
-        seenTargets.add(key);
+        const tabKey = item.targetTabId !== null ? `tab:${item.targetTabId}` : 'new_chat';
+        const urlKey = item.targetTabId !== null && isConversationUrl(item.targetUrl, p)
+            ? `url:${normalizeTabUrlKey(item.targetUrl)}`
+            : null;
+        if (seenTargets.has(tabKey) || (urlKey && seenTargets.has(urlKey))) continue;
+        seenTargets.add(tabKey);
+        if (urlKey) seenTargets.add(urlKey);
         heads.push(item);
+    }
+
+    // Pre-claim live tab IDs already directly targeted by other head items so URL fallback
+    // never merges two separate queued tabs into the same single tab after a partial tab close.
+    const livePlatformTabs = await platformTabs(p);
+    const liveTabIds = new Set(livePlatformTabs.map(t => t.id));
+    const claimedTabIds = new Set();
+    for (const hItem of heads) {
+        const directId = hItem.createdTabId || hItem.targetTabId;
+        if (Number.isInteger(directId) && liveTabIds.has(directId)) claimedTabIds.add(directId);
     }
 
     let sentCount = 0;
@@ -660,15 +727,17 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
     for (let item of heads) {
         if (item.status === 'verifying') {
             const targetId = item.createdTabId || item.targetTabId;
-            const tab = await resolveLiveTab(p, targetId, item.targetUrl);
+            const tab = await resolveLiveTab(p, targetId, item.targetUrl, claimedTabIds);
             if (!tab) {
                 removedIds.add(item.id);
                 await logEvent(p, { tabId: targetId, title: item.targetTitle, url: item.targetUrl, code: 'QUEUED_SKIPPED', detail: `Target tab closed while verifying queued message: "${preview(item.text)}"` });
                 continue;
             }
+            claimedTabIds.add(tab.id);
             handledTabIds.add(tab.id);
             const check = await performTab(tab, item.text, 'verify', p);
-            if (check.code === 'DELIVERY_CONFIRMED') {
+            const countIncreased = !item.repeatedSameMessage || !Number.isFinite(item.beforeUserMessages) || (Number.isFinite(check.userMessageCount) && check.userMessageCount > item.beforeUserMessages);
+            if (check.code === 'DELIVERY_CONFIRMED' && countIncreased) {
                 removedIds.add(item.id);
                 sentCount++;
                 lastSentMap[String(tab.id)] = Date.now();
@@ -680,7 +749,13 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
                     removedIds.add(item.id);
                     await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, debug: check.debug, code: 'QUEUED_BLOCKED', detail: `Could not verify queued message after ${verifyTries} checks: "${preview(item.text)}"` });
                 } else {
-                    updatedItems.set(item.id, { ...item, targetTabId: item.targetTabId !== null ? tab.id : null, verifyTries });
+                    updatedItems.set(item.id, {
+                        ...item,
+                        targetTabId: item.targetTabId !== null ? tab.id : null,
+                        createdTabId: item.targetTabId === null ? tab.id : item.createdTabId,
+                        targetUrl: tab.url || item.targetUrl,
+                        verifyTries
+                    });
                     verifying = true;
                 }
             }
@@ -689,20 +764,27 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
 
         let tab = null;
         if (item.targetTabId !== null) {
-            tab = await resolveLiveTab(p, item.targetTabId, item.targetUrl);
+            tab = await resolveLiveTab(p, item.targetTabId, item.targetUrl, claimedTabIds);
             if (!tab) {
                 removedIds.add(item.id);
                 await logEvent(p, { tabId: item.targetTabId, title: item.targetTitle, url: item.targetUrl, code: 'QUEUED_SKIPPED', detail: `Target tab was closed; skipped queued message: "${preview(item.text)}"` });
                 continue;
             }
+            claimedTabIds.add(tab.id);
             if (tab.id !== item.targetTabId) {
                 item = { ...item, targetTabId: tab.id, targetWindowId: tab.windowId, targetTitle: tab.title || item.targetTitle, targetUrl: tab.url || item.targetUrl };
                 updatedItems.set(item.id, item);
             }
         } else {
             if (Number.isInteger(item.createdTabId)) {
-                const existingTab = await chrome.tabs.get(item.createdTabId).catch(() => null);
-                if (existingTab && isPlatformUrl(existingTab.url, p)) tab = existingTab;
+                tab = await resolveLiveTab(p, item.createdTabId, item.targetUrl, claimedTabIds);
+                if (tab) {
+                    claimedTabIds.add(tab.id);
+                    if (tab.id !== item.createdTabId) {
+                        item = { ...item, createdTabId: tab.id, targetUrl: tab.url || item.targetUrl };
+                        updatedItems.set(item.id, item);
+                    }
+                }
             }
             if (!tab) {
                 if (typeof chrome.tabs.create !== 'function') {
@@ -711,12 +793,15 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
                     continue;
                 }
                 const created = await createNewChatTab(p, item.targetWindowId);
-                updatedItems.set(item.id, { ...item, createdTabId: created.id });
+                claimedTabIds.add(created.id);
+                item = { ...item, createdTabId: created.id, targetUrl: created.url || item.targetUrl };
+                updatedItems.set(item.id, item);
                 tab = await waitTabReady(created.id, p, 10_000);
                 if (!tab || !isPlatformUrl(tab.url, p)) {
                     const tries = (item.tries || 0) + 1;
                     if (tries < MAX_RETRIES) {
-                        updatedItems.set(item.id, { ...item, createdTabId: created.id, tries });
+                        item = { ...item, tries };
+                        updatedItems.set(item.id, item);
                         needsResetRetry = true;
                     } else {
                         removedIds.add(item.id);
@@ -724,9 +809,15 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
                     }
                     continue;
                 }
+                item = { ...item, targetUrl: tab.url || item.targetUrl };
+                updatedItems.set(item.id, item);
             }
         }
 
+        if (handledTabIds.has(tab.id)) {
+            waitingBusy = true;
+            continue;
+        }
         handledTabIds.add(tab.id);
         const now = Date.now();
         const isUnlocking = isResetTrigger || !!item.awaitingUnlock;
@@ -754,7 +845,15 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
                 waitingBusy = true;
             }
         } else if (res.sendClicked || res.code === 'SEND_NOT_ACCEPTED') {
-            updatedItems.set(item.id, { ...item, status: 'verifying', verifyTries: 0, awaitingUnlock: false });
+            updatedItems.set(item.id, {
+                ...item,
+                status: 'verifying',
+                verifyTries: 0,
+                awaitingUnlock: false,
+                targetUrl: res.url || tab.url || item.targetUrl,
+                beforeUserMessages: res.beforeUserMessages,
+                repeatedSameMessage: res.repeatedSameMessage
+            });
             verifying = true;
             await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, debug: res.debug, code: 'WAITING', detail: 'Clicked Send for queued message; verifying delivery in 30s.' });
         } else if (res.code === 'RATE_LIMITED' || res.code === 'DISABLED') {
@@ -821,7 +920,7 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
     const shouldKeepDraining = remainingQueue.length > 0 && !hitNewRateLimit && (sentCount > 0 || waitingBusy || verifying || (!isResetTrigger && needsResetRetry));
     let syncedTo = null;
     await savePlatformMonitor(p, current => {
-        const rl = { ...(current.rateLimitedTabs || {}) };
+        const rl = reconcileRateLimitedTabs(current.rateLimitedTabs, livePlatformTabs, p);
         for (const tid of clearedRlTabs) delete rl[String(tid)];
         for (const entry of newRlEntries) rl[String(entry.tabId)] = entry;
         const next = {
@@ -866,15 +965,31 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
     const monitor = state.platformMonitors[p];
     const settings = normalizeSettings(monitor.settings || state.platformSettings[p]);
     const now = Date.now();
-    const existing = continuingCycle ? monitor.cycle : null;
+    const existing = continuingCycle && isCycleActive(monitor.cycle, now) ? monitor.cycle : null;
     const cycleId = existing?.id || `w5h-${p}-${now}`;
     const { proceedMessage, pingMessage } = settings;
+    let liveTabsSnapshot = null;
+    let scannedRlEntries = [];
+    let bestScannedResetAt = null;
+
+    const mergeRlState = (rawRl, clearedTabIds = []) => {
+        const base = liveTabsSnapshot
+            ? reconcileRateLimitedTabs(rawRl, liveTabsSnapshot, p)
+            : { ...(rawRl || {}) };
+        for (const entry of scannedRlEntries) {
+            const k = String(entry.tabId);
+            base[k] = { ...entry, detectedAt: base[k]?.detectedAt || entry.detectedAt };
+        }
+        for (const tid of clearedTabIds) delete base[String(tid)];
+        return base;
+    };
 
     const completeCycle = async (action, detail, clearedTabIds = [], extra = {}) => {
         const doneAt = Date.now();
+        let syncedBannerTo = null;
         await savePlatformMonitor(p, current => {
-            const rl = { ...(current.rateLimitedTabs || {}) };
-            for (const tid of clearedTabIds) delete rl[String(tid)];
+            const rl = mergeRlState(current.rateLimitedTabs, clearedTabIds);
+            const curSettings = normalizeSettings(current.settings || settings);
             const next = {
                 ...current,
                 rateLimitedTabs: rl,
@@ -883,12 +998,21 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
             if (current.running) {
                 const preserveFutureOnManualFail = manual && action === 'blocked' && Number.isFinite(current.nextResetAt) && current.nextResetAt > doneAt;
                 if (!preserveFutureOnManualFail) {
-                    next.nextResetAt = doneAt + normalizeSettings(current.settings).windowMinutes * MINUTE_MS;
-                    next.scheduleReason = action === 'queued' ? 'queued_sent' : action === 'proceed' ? 'proceed_sent' : action === 'ping' ? 'ping_sent' : 'completed';
+                    if (action === 'blocked' && bestScannedResetAt && bestScannedResetAt > doneAt && curSettings.autoSyncFromBanner) {
+                        next.nextResetAt = bestScannedResetAt + 30_000;
+                        next.scheduleReason = 'banner_sync';
+                        syncedBannerTo = next.nextResetAt;
+                    } else {
+                        next.nextResetAt = doneAt + curSettings.windowMinutes * MINUTE_MS;
+                        next.scheduleReason = action === 'queued' ? 'queued_sent' : action === 'proceed' ? 'proceed_sent' : action === 'ping' ? 'ping_sent' : 'completed';
+                    }
                 }
             }
             return next;
         });
+        if (syncedBannerTo) {
+            await logEvent(p, { code: 'SYNCED', title: '5h Timer', detail: `Auto-synced reset time from banner to ${new Date(syncedBannerTo).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` });
+        }
         await cleanupPlatformAlarmIfIdle(p);
     };
 
@@ -896,6 +1020,7 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
         const retryAt = Date.now() + RETRY_MS;
         await savePlatformMonitor(p, current => ({
             ...current,
+            rateLimitedTabs: mergeRlState(current.rateLimitedTabs),
             cycle: { id: cycleId, status, manual, action, targetTabId, tries, retryAt, startedAt: existing?.startedAt || now, detail, ...extra }
         }));
         if (manual) await ensurePlatformAlarm(p);
@@ -903,10 +1028,10 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
     };
 
     // Never double-click Send if a previous click was unconfirmed — verify delivery instead.
-    if (existing?.status === 'verifying' && Number.isInteger(existing.targetTabId)) {
-        const tab = await chrome.tabs.get(existing.targetTabId).catch(() => null);
-        if (!tab || !isPlatformUrl(tab.url, p)) {
-            await logEvent(p, { tabId: existing.targetTabId, title: '5h Reset', code: 'BLOCKED', detail: 'Target tab closed before delivery could be verified.' });
+    if (existing?.status === 'verifying' && (Number.isInteger(existing.targetTabId) || existing.targetTabUrl)) {
+        const tab = await resolveLiveTab(p, existing.targetTabId, existing.targetTabUrl);
+        if (!tab) {
+            await logEvent(p, { tabId: existing.targetTabId, title: '5h Reset', url: existing.targetTabUrl, code: 'BLOCKED', detail: 'Target tab closed before delivery could be verified.' });
             await completeCycle('blocked', 'Tab closed during verification');
             return { action: existing.action, status: 'blocked' };
         }
@@ -916,6 +1041,7 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
         if (check.code === 'DELIVERY_CONFIRMED' && countIncreased) {
             const code = existing.action === 'proceed' ? 'PROCEED_SENT' : 'PING_SENT';
             await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, url: tab.url, code, detail: `Verified "${expected}" in chat.` });
+            liveTabsSnapshot = await platformTabs(p);
             await completeCycle(existing.action, `Verified "${expected}"`, existing.action === 'proceed' ? [tab.id] : []);
             return { action: existing.action, sentCount: 1, tabIds: [tab.id] };
         }
@@ -926,6 +1052,7 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
             return { action: existing.action, status: 'blocked' };
         }
         await scheduleRetry('verifying', existing.action, tab.id, tries, `Verifying "${expected}"...`, {
+            targetTabUrl: tab.url || existing.targetTabUrl || null,
             expectedMessage: expected,
             beforeUserMessages: existing.beforeUserMessages,
             repeatedSameMessage: existing.repeatedSameMessage
@@ -944,6 +1071,7 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
 
     // Step 2: Scan ALL open tabs for this platform across all browser windows for paused chats.
     const tabs = await platformTabs(p);
+    liveTabsSnapshot = tabs;
     const tabsToScan = tabs.filter(tab => !handledSet.has(tab.id));
     const scans = await runWithConcurrency(tabsToScan, SCAN_PARALLELISM, async tab => {
         const res = await withTimeout(
@@ -956,13 +1084,29 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
 
     const latestState = await readAllState();
     const latestMon = latestState.platformMonitors[p];
-    const recordedMap = latestMon.rateLimitedTabs || {};
-    const pingTabId = Number.isInteger(latestMon.pingTabId) ? latestMon.pingTabId : null;
+    const recordedMap = reconcileRateLimitedTabs(latestMon.rateLimitedTabs, tabs, p);
+    const pingByUrl = !tabs.some(t => t.id === latestMon.pingTabId) && latestMon.pingTabUrl
+        ? tabs.find(t => normalizeTabUrlKey(t.url) === normalizeTabUrlKey(latestMon.pingTabUrl))
+        : null;
+    const pingTabId = Number.isInteger(latestMon.pingTabId) && tabs.some(t => t.id === latestMon.pingTabId)
+        ? latestMon.pingTabId
+        : (pingByUrl ? pingByUrl.id : null);
 
     const pausedCandidates = [];
     for (const { tab, res } of scans) {
         const rec = recordedMap[String(tab.id)];
         if (res.code === 'RATE_LIMITED') {
+            const parsed = parseRateLimitResetAt(res.bannerText || res.detail || '', now);
+            if (parsed && (!bestScannedResetAt || parsed < bestScannedResetAt)) bestScannedResetAt = parsed;
+            scannedRlEntries.push({
+                tabId: tab.id,
+                title: tab.title || meta.name,
+                url: tab.url,
+                detectedAt: rec?.detectedAt || now,
+                bannerText: String(res.bannerText || res.detail || '').slice(0, 240),
+                userMessageCount: Number.isFinite(res.userMessageCount) ? res.userMessageCount : null,
+                resetAtHint: parsed
+            });
             pausedCandidates.push({ tab, liveBanner: true, detectedAt: rec?.detectedAt || now });
         } else if (rec && res.code !== 'BUSY') {
             const userContinued = Number.isFinite(res.userMessageCount) && Number.isFinite(rec.userMessageCount) && res.userMessageCount > rec.userMessageCount;
@@ -983,7 +1127,7 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
         const res = await performTab(tab, proceedMessage, 'proceed', p);
         if (res.code === 'SENT') {
             proceedSentIds.push(tab.id);
-            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code: 'PROCEED_SENT', detail: `Sent "${proceedMessage}" to resume paused chat.` });
+            await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, url: tab.url, code: 'PROCEED_SENT', detail: `Sent "${proceedMessage}" to resume paused chat.` });
         } else if (res.sendClicked || res.code === 'SEND_NOT_ACCEPTED') {
             if (!unconfirmedProceed) unconfirmedProceed = { tab, res };
         } else if (!firstProceedRetry) {
@@ -1004,14 +1148,15 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
     }
 
     if (queueRes.hasQueue && (queueRes.needsResetRetry || queueRes.verifying || queueRes.waitingBusy)) {
-        const tries = (existing?.tries || 0) + 1;
+        const tries = (existing?.action === 'queued' ? (existing.tries || 0) : 0) + 1;
         await scheduleRetry('retrying', 'queued', null, tries, queueRes.verifying ? 'Verifying queued message...' : queueRes.waitingBusy ? 'Waiting for tab to finish generating...' : 'Retrying queued message in 30s...');
         return { action: 'queued', status: 'retrying', remainingQueue: queueRes.remainingCount };
     }
 
     if (unconfirmedProceed) {
-        const tries = (existing?.tries || 0) + 1;
+        const tries = (existing?.action === 'proceed' ? (existing.tries || 0) : 0) + 1;
         await scheduleRetry('verifying', 'proceed', unconfirmedProceed.tab.id, tries, `Verifying "${proceedMessage}"...`, {
+            targetTabUrl: unconfirmedProceed.tab.url || null,
             expectedMessage: proceedMessage,
             beforeUserMessages: unconfirmedProceed.res.beforeUserMessages,
             repeatedSameMessage: unconfirmedProceed.res.repeatedSameMessage
@@ -1021,18 +1166,22 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
     }
     if (firstProceedRetry) {
         const { tab, res } = firstProceedRetry;
+        if (res.code === 'RATE_LIMITED') {
+            const parsed = parseRateLimitResetAt(res.bannerText || res.detail || '', now);
+            if (parsed && (!bestScannedResetAt || parsed < bestScannedResetAt)) bestScannedResetAt = parsed;
+        }
         const retryable = ['RATE_LIMITED', 'DISABLED', 'NO_COMPOSER', 'SEND_NOT_FOUND', 'WRITE_FAILED', 'WRITE_MISMATCH', 'MODAL', 'BUSY', 'ERROR'];
-        const tries = (existing?.tries || 0) + 1;
+        const tries = (existing?.action === 'proceed' ? (existing.tries || 0) : 0) + 1;
         if (retryable.includes(res.code) && tries < MAX_RETRIES) {
-            let reloadedOnce = !!existing?.reloadedOnce;
+            let reloadedOnce = existing?.action === 'proceed' && !!existing?.reloadedOnce;
             if (['RATE_LIMITED', 'DISABLED'].includes(res.code) && tries === 2 && !reloadedOnce && isConversationUrl(tab.url, p) && typeof chrome.tabs.reload === 'function') {
                 try {
                     await chrome.tabs.reload(tab.id);
                     reloadedOnce = true;
-                    await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, code: 'RELOADED', detail: 'Reloaded paused tab once to clear stale rate-limit lock.' });
+                    await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, url: tab.url, code: 'RELOADED', detail: 'Reloaded paused tab once to clear stale rate-limit lock.' });
                 } catch { /* continue retry */ }
             }
-            await scheduleRetry('retrying', 'proceed', tab.id, tries, `${res.code}: retrying "${proceedMessage}" in 30s`, { reloadedOnce });
+            await scheduleRetry('retrying', 'proceed', tab.id, tries, `${res.code}: retrying "${proceedMessage}" in 30s`, { reloadedOnce, targetTabUrl: tab.url || null });
             await logEvent(p, { tabId: tab.id, title: tab.title || meta.name, url: tab.url, debug: res.debug, code: 'WAITING', detail: `Paused tab still locked (${res.code}, try ${tries}/${MAX_RETRIES}); retrying "${proceedMessage}" in 30s.` });
             return { action: 'proceed', status: 'retrying', tabId: tab.id, code: res.code };
         }
@@ -1044,13 +1193,13 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
     // Step 3: No queued messages and no paused chats waiting -> send "hi" in an existing open tab (never open a new tab).
     let pingTab = null;
     const stickyBroken = continuingCycle && existing?.action === 'ping' && existing?.reloadedOnce && (existing?.tries || 0) >= 3;
-    if (continuingCycle && !stickyBroken && existing?.action === 'ping' && Number.isInteger(existing.targetTabId)) {
-        const candidate = await chrome.tabs.get(existing.targetTabId).catch(() => null);
-        if (candidate && isPlatformUrl(candidate.url, p)) pingTab = candidate;
+    if (continuingCycle && !stickyBroken && existing?.action === 'ping' && (Number.isInteger(existing.targetTabId) || existing.targetTabUrl)) {
+        const candidate = await resolveLiveTab(p, existing.targetTabId, existing.targetTabUrl);
+        if (candidate) pingTab = candidate;
     }
     if (!pingTab && !stickyBroken && (Number.isInteger(pingTabId) || latestMon.pingTabUrl)) {
         const candidate = await resolveLiveTab(p, pingTabId, latestMon.pingTabUrl);
-        if (candidate) pingTab = candidate;
+        if (candidate && !handledSet.has(candidate.id)) pingTab = candidate;
     }
     if (!pingTab) {
         const brokenId = stickyBroken ? existing.targetTabId : null;
@@ -1063,7 +1212,13 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
             scans.find(({ res }) => res.code === 'NOT_RATE_LIMITED') ||
             scans.find(({ tab, res }) => !tab.discarded && !['BUSY', 'ERROR', 'PERMISSION_REQUIRED', 'TIMEOUT'].includes(res.code));
         if (healthyScan) pingTab = healthyScan.tab;
-        else if (tabs.length) pingTab = tabs.find(t => t.id !== brokenId && !t.discarded) || tabs.find(t => !t.discarded) || tabs[0];
+        else if (tabs.length) {
+            pingTab =
+                tabs.find(t => t.id !== brokenId && !handledSet.has(t.id) && !t.discarded) ||
+                tabs.find(t => t.id !== brokenId && !t.discarded) ||
+                tabs.find(t => !t.discarded) ||
+                tabs[0];
+        }
     }
     if (!pingTab) {
         await logEvent(p, { code: 'BLOCKED', title: '5h Reset', detail: `No open ${meta.name} tab found to send "${pingMessage}". Keep an existing ${meta.name} tab open.` });
@@ -1078,8 +1233,9 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
         return { action: 'ping', sentCount: 1, tabIds: [pingTab.id] };
     }
     if (pingRes.sendClicked || pingRes.code === 'SEND_NOT_ACCEPTED') {
-        const tries = (existing?.tries || 0) + 1;
+        const tries = (existing?.action === 'ping' ? (existing.tries || 0) : 0) + 1;
         await scheduleRetry('verifying', 'ping', pingTab.id, tries, `Verifying "${pingMessage}"...`, {
+            targetTabUrl: pingTab.url || null,
             expectedMessage: pingMessage,
             beforeUserMessages: pingRes.beforeUserMessages,
             repeatedSameMessage: pingRes.repeatedSameMessage
@@ -1087,10 +1243,14 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
         await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, debug: pingRes.debug, code: 'WAITING', detail: `Clicked Send for "${pingMessage}"; verifying delivery in 30s.` });
         return { action: 'ping', status: 'verifying', tabId: pingTab.id };
     }
+    if (pingRes.code === 'RATE_LIMITED') {
+        const parsed = parseRateLimitResetAt(pingRes.bannerText || pingRes.detail || '', now);
+        if (parsed && (!bestScannedResetAt || parsed < bestScannedResetAt)) bestScannedResetAt = parsed;
+    }
     const retryable = ['NO_COMPOSER', 'DISABLED', 'SEND_NOT_FOUND', 'WRITE_FAILED', 'WRITE_MISMATCH', 'MODAL', 'BUSY', 'ERROR', 'RATE_LIMITED'];
-    const tries = (existing?.tries || 0) + 1;
+    const tries = (existing?.action === 'ping' ? (existing.tries || 0) : 0) + 1;
     if (retryable.includes(pingRes.code) && tries < MAX_RETRIES) {
-        let reloadedOnce = !!existing?.reloadedOnce;
+        let reloadedOnce = existing?.action === 'ping' && !!existing?.reloadedOnce;
         if (['NO_COMPOSER', 'DISABLED', 'RATE_LIMITED'].includes(pingRes.code) && tries === 2 && !reloadedOnce && typeof chrome.tabs.reload === 'function') {
             try {
                 await chrome.tabs.reload(pingTab.id);
@@ -1098,7 +1258,7 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
                 await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, code: 'RELOADED', detail: `Reloaded ping tab once after ${pingRes.code} to recover composer.` });
             } catch { /* continue retry */ }
         }
-        await scheduleRetry('retrying', 'ping', pingTab.id, tries, `${pingRes.code}: retrying "${pingMessage}" in 30s`, { reloadedOnce });
+        await scheduleRetry('retrying', 'ping', pingTab.id, tries, `${pingRes.code}: retrying "${pingMessage}" in 30s`, { reloadedOnce, targetTabUrl: pingTab.url || null });
         await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, debug: pingRes.debug, code: 'WAITING', detail: `Ping tab not ready (${pingRes.code}, try ${tries}/${MAX_RETRIES}); retrying in 30s.` });
         return { action: 'ping', status: 'retrying', tabId: pingTab.id, code: pingRes.code };
     }
@@ -1122,22 +1282,28 @@ async function tick(platformId) {
     if (busyPlatforms.has(p)) return;
     busyPlatforms.add(p);
     try {
+        const now = Date.now();
         const state = await readAllState();
         const monitor = state.platformMonitors[p];
-        const manualPending = monitor?.cycle?.manual && ['retrying', 'verifying'].includes(monitor.cycle.status);
+        const cyclePending = ['retrying', 'verifying'].includes(monitor?.cycle?.status);
+        const activeRetry = cyclePending && isCycleActive(monitor.cycle, now);
+        if (cyclePending && !activeRetry && !monitor?.running) {
+            await savePlatformMonitor(p, current => ({ ...current, cycle: null }));
+            await cleanupPlatformAlarmIfIdle(p);
+        }
+        const manualPending = !!monitor?.cycle?.manual && activeRetry;
         const draining = !!monitor?.queueDraining;
         if (!(monitor?.running || manualPending || draining)) return;
 
         if (!monitor.running && manualPending) {
-            if (Date.now() >= (monitor.cycle.retryAt || 0)) {
+            if (now >= (monitor.cycle.retryAt || 0)) {
                 await runResetCheck(p, { manual: true, continuingCycle: true });
             }
             return;
         }
 
-        if (isWindowResetDue(monitor, Date.now())) {
-            const continuing = ['retrying', 'verifying'].includes(monitor.cycle?.status);
-            await runResetCheck(p, { manual: false, continuingCycle: continuing });
+        if (isWindowResetDue(monitor, now)) {
+            await runResetCheck(p, { manual: false, continuingCycle: activeRetry });
             return;
         }
 
@@ -1146,7 +1312,7 @@ async function tick(platformId) {
             return;
         }
 
-        if (monitor.running && Date.now() - (monitor.lastScanAt || 0) >= PASSIVE_SCAN_MS) {
+        if (monitor.running && now - (monitor.lastScanAt || 0) >= PASSIVE_SCAN_MS) {
             await scanRateLimits(p, { logSummary: false, updateScanAt: true });
         }
     } catch (error) {
@@ -1173,6 +1339,11 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         const norm = text => String(text || '').replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').replace(/\u200b/g, '').trim();
         const sameText = (a, b) => norm(a).replace(/\n{2,}/g, '\n') === norm(b).replace(/\n{2,}/g, '\n');
         const label = el => norm(`${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('title') || ''} ${el.innerText || el.textContent || ''}`).replace(/\s+/g, ' ');
+        const buttonLabels = el => [
+            el?.getAttribute?.('aria-label'),
+            el?.getAttribute?.('title'),
+            el?.innerText || el?.textContent
+        ].map(v => norm(v).replace(/\s+/g, ' ')).filter(Boolean);
         const parentOf = el => el?.parentElement || el?.parent || el?.getRootNode?.()?.host || null;
 
         let cachedDocRoots = null;
@@ -1366,9 +1537,11 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             if (/\b(?:ask|prompt|message|chat|reply|follow[- ]?up|type here)\b/i.test(hint)) return false;
             return /^(?:search|filter|find)\b/i.test(hint);
         };
+        const NON_TEXT_INPUT_RE = /^(?:hidden|checkbox|radio|file|submit|button|reset|image|range|color|date|time|datetime-local|month|week)$/i;
         const isEditable = el => {
             const tag = (el.tagName || '').toUpperCase();
-            if (tag === 'TEXTAREA' || tag === 'INPUT') return true;
+            if (tag === 'TEXTAREA') return true;
+            if (tag === 'INPUT') return !NON_TEXT_INPUT_RE.test(el.type || el.getAttribute?.('type') || '');
             const ce = el.getAttribute?.('contenteditable');
             return ce === '' || ce === 'true' || ce === 'plaintext-only' || el.isContentEditable === true;
         };
@@ -1435,9 +1608,10 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             return parts.join(' · ');
         };
 
+        const STOP_BTN_RE = /^(?:stop(?: generating| streaming| response| creating| agent)?|stop response generation|עצור(?: יצירה| תשובה| תגובה)?|הפסק(?: יצירה| תשובה)?)$/i;
         const isGenerating = () => {
             if (findVisible(adapter.stopSelectors)) return true;
-            return queryAllDeep(document, 'button').some(btn => visible(btn) && /^(stop(?: generating| streaming| response| creating| agent)?|stop response generation|עצור(?: יצירה| תשובה| תגובה)?|הפסק(?: יצירה| תשובה)?)$/i.test(label(btn)));
+            return queryAllDeep(document, 'button').some(btn => visible(btn) && buttonLabels(btn).some(t => STOP_BTN_RE.test(t)));
         };
 
         const detectRateLimitBanner = () => {
@@ -1446,15 +1620,17 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                 /you(?:'ve|\s+have)?\s+hit\s+(?:your|our|the)\s+[^.\n]{0,60}(?:limit|quota|cap)/i,
                 /5[- ]?h(?:our)?\s+(?:limit|quota|cap)\s+(?:reached|exceeded|exhausted|hit)/i,
                 /reached\s+(?:your|our|the)\s+(?:maximum|current|usage|message|rate|session|plan|plus|pro|free|gpt|o1|o3|o4|claude|gemini|model)[-\w.\s]{0,35}(?:limit|quota|cap)/i,
-                /(?:limit|quota|cap)\s+(?:will\s+)?(?:resets?|refresh(?:es)?)\s+(?:after|at|in|\d)/i,
-                /(?:resets?|refresh(?:es)?)\s+(?:at\s+|after\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i,
-                /(?:resets?|refresh(?:es)?)\s+(?:at|after)\s+\d{1,2}:\d{2}\b/i,
+                /(?:limit|quota|cap)\s+(?:will\s+)?(?:resets?|refresh(?:es)?)\s+(?:after|at|in|today|tomorrow|\d)/i,
+                /(?:resets?|refresh(?:es)?)\s+(?:(?:today|tomorrow)[,\s]+)?(?:at\s+|after\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i,
+                /(?:resets?|refresh(?:es)?)\s+(?:(?:today|tomorrow)[,\s]+)?(?:at|after)\s+\d{1,2}:\d{2}\b/i,
                 /(?:resets?|refresh(?:es)?)\s+in\s+\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m)\b/i,
                 /responses\s+will\s+use\s+[^.\n]{0,50}until\s+your\s+(?:limit|quota|cap)\s+resets/i,
                 /too\s+many\s+(?:requests|messages)\b/i,
                 /out\s+of\s+(?:free\s+|plus\s+|pro\s+)?(?:messages|requests|prompts|credits|usage)\b/i,
+                /\b(?:no|0)\s+(?:free\s+|plus\s+|pro\s+)?(?:messages|requests|prompts)\s+(?:remaining|left)\b/i,
                 /maximum\s+number\s+of\s+(?:messages|requests|prompts)\b/i,
                 /(?:hourly|daily|weekly|usage|rate|message|session|quota|plan)\s+(?:cap|limit)\s+(?:reached|exceeded|exhausted|hit)|quota\s+(?:reached|exceeded|exhausted)/i,
+                /resource\s+has\s+been\s+exhausted|resource[-_ ]exhausted\b/i,
                 /try\s+again\s+(?:after|at|in)\s+(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}|\d+\s*(?:hour|hr|minute|min))/i,
                 /הגעת\s+למגבלת|מגבלת\s+(?:הודעות|שימוש|קצב|תוכנית)|המגבלה\s+תתאפס|יתאפס\s+(?:בשעה|לאחר|בעוד)|יותר\s+מדי\s+(?:בקשות|הודעות)|נסה\s+שוב\s+(?:בעוד|אחרי|לאחר|בשעה)/i
             ];
@@ -1483,7 +1659,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                 seen.add(el);
                 if (isSkippedNode(el)) return null;
                 if (!visible(el) || !notInBubble(el) || hasAncestorMatching(el, '[aria-hidden="true"], [inert], nav, [role="navigation"]')) return null;
-                if (el.querySelector?.(messageBubbleSelector)) return null;
+                if (el.querySelector?.(messageBubbleSelector) || el.shadowRoot?.querySelector?.(messageBubbleSelector)) return null;
                 const text = norm(el.innerText || el.textContent || '').replace(/\s+/g, ' ');
                 const testId = String(el.getAttribute?.('data-testid') || '');
                 const explicitTestId = /rate[-_]?limit|usage[-_]?limit|limit[-_]?banner|limit[-_]?reached|message[-_]?limit|session[-_]?limit/i.test(testId);
@@ -1499,7 +1675,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                     if (hit) return hit;
                 }
             }
-            // Walk non-message, non-nav UI inside <main> (catches deeply nested Tailwind banners & turn-level error cards)
+            // Walk non-message, non-nav UI inside <main> (including shadow roots) to catch deeply nested Tailwind banners & turn-level error cards
             const walkNonMessage = (node, depth = 0) => {
                 if (!node || depth > 24) return null;
                 if (isSkippedNode(node)) return null;
@@ -1511,18 +1687,24 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                     const found = walkNonMessage(kids[i], depth + 1);
                     if (found) return found;
                 }
+                const shadowKids = node.shadowRoot?.children || [];
+                for (let i = 0; i < shadowKids.length; i++) {
+                    const found = walkNonMessage(shadowKids[i], depth + 1);
+                    if (found) return found;
+                }
                 return null;
             };
-            const mainRoot = document.querySelector?.('main') || document.body;
+            const mainRoot = queryAllDeep(document, 'main')[0] || document.body;
             if (mainRoot) {
                 const hit = walkNonMessage(mainRoot, 0);
                 if (hit) return hit;
             }
             // Also detect an interrupted response showing a "Continue generating" button so we send "proceed" instead of "hi"
+            const CONTINUE_BTN_RE = /^(?:continue generating|continue response|המשך יצירה)$/i;
             const continueBtn = queryAllDeep(mainRoot || document, 'button').find(btn =>
-                visible(btn) && notInBubble(btn) && /^(?:continue generating|continue response|המשך יצירה)$/i.test(label(btn))
+                visible(btn) && notInBubble(btn) && buttonLabels(btn).some(t => CONTINUE_BTN_RE.test(t))
             );
-            if (continueBtn) return { detected: true, text: label(continueBtn) };
+            if (continueBtn) return { detected: true, text: buttonLabels(continueBtn).find(t => CONTINUE_BTN_RE.test(t)) || label(continueBtn) };
             return { detected: false, text: '' };
         };
 
@@ -1547,19 +1729,35 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         const getUserNodes = () => queryAllDeep(document, adapter.userMessageSelectors);
         const getAssistantCount = () => queryAllDeep(document, adapter.assistantMessageSelectors).length;
 
+        const stripUserPrefix = s => String(s || '').replace(/^(?:you said:|אתה אמרת:)\s*/i, '').trim();
         const extractUserText = node => {
             if (!node) return '';
-            const inner = node.querySelector?.('.whitespace-pre-wrap, [data-message-text], .query-text, p');
-            const raw = norm(inner?.innerText || inner?.textContent || node.innerText || node.textContent || '');
-            return raw.replace(/^(?:you said:|אתה אמרת:)\s*/i, '').trim();
+            const inner = node.querySelector?.('.whitespace-pre-wrap, [data-message-text], .query-text');
+            if (inner) return stripUserPrefix(norm(inner.innerText || inner.textContent || ''));
+            const paragraphs = node.querySelectorAll ? [...node.querySelectorAll('p')] : [];
+            if (paragraphs.length > 0) {
+                const joined = paragraphs.map(p => norm(p.innerText || p.textContent || '')).filter(Boolean).join('\n');
+                if (joined) return stripUserPrefix(joined);
+            }
+            return stripUserPrefix(norm(node.innerText || node.textContent || ''));
         };
         const userMessageMatches = (node, wantedText) => {
             const wanted = norm(wantedText);
             if (!wanted || !node) return false;
             if (sameText(extractUserText(node), wanted)) return true;
-            const full = norm(node.innerText || node.textContent || '').replace(/^(?:you said:|אתה אמרת:)\s*/i, '').trim();
+            const full = stripUserPrefix(norm(node.innerText || node.textContent || ''));
             if (sameText(full, wanted)) return true;
-            return full.split('\n').map(l => l.trim()).filter(Boolean).includes(wanted);
+            const wantedLines = wanted.split('\n').map(l => l.trim()).filter(Boolean);
+            const fullLines = full.split('\n').map(l => l.trim()).filter(Boolean);
+            if (!wantedLines.length || wantedLines.length > fullLines.length) return false;
+            for (let start = 0; start <= fullLines.length - wantedLines.length; start++) {
+                let allMatch = true;
+                for (let j = 0; j < wantedLines.length; j++) {
+                    if (fullLines[start + j] !== wantedLines[j]) { allMatch = false; break; }
+                }
+                if (allMatch) return true;
+            }
+            return false;
         };
 
         if (mode === 'verify') {
@@ -1598,7 +1796,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             input = findComposer();
         }
         if (!input) {
-            if (mode === 'proceed' || mode === 'queued') {
+            if (mode === 'proceed' || mode === 'queued' || mode === 'ping') {
                 const banner = detectRateLimitBanner();
                 if (banner.detected) return reply('RATE_LIMITED', banner.text, { rateLimited: true, bannerText: banner.text, composerDisabled: true, userMessageCount: userMessageCountNow });
             }
@@ -1618,7 +1816,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         }
 
         if (input.matches?.(':disabled') || input.getAttribute('aria-disabled') === 'true') {
-            if (mode === 'proceed' || mode === 'queued') {
+            if (mode === 'proceed' || mode === 'queued' || mode === 'ping') {
                 const banner = detectRateLimitBanner();
                 if (banner.detected) return reply('RATE_LIMITED', banner.text, { rateLimited: true, bannerText: banner.text, composerDisabled: true, userMessageCount: userMessageCountNow });
             }
@@ -1719,7 +1917,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
                 }
             }
             for (const root of localRoots.slice(0, 4)) {
-                const btn = queryAllDeep(root, 'button').find(b => activeButton(b) && ICON_SEND_RE.test(label(b)));
+                const btn = queryAllDeep(root, 'button').find(b => activeButton(b) && buttonLabels(b).some(t => ICON_SEND_RE.test(t)));
                 if (btn) return btn;
             }
             for (const selector of adapter.sendSelectors) {
@@ -1853,16 +2051,24 @@ chrome.alarms.onAlarm.addListener(alarm => {
 
 async function restoreOnStartup() {
     await serializeWrite(async () => {
+        const now = Date.now();
         const state = await readAllState();
         const nextMonitors = {};
         for (const id of PLATFORM_IDS) {
             const prev = state.platformMonitors[id];
+            const prevCycle = prev.cycle || null;
+            const dropCycle = prevCycle && (
+                prevCycle.status === 'running' ||
+                (['retrying', 'verifying'].includes(prevCycle.status) && !isCycleActive(prevCycle, now))
+            );
+            const hasQueue = (state.platformQueues[id] || []).length > 0;
             const mon = {
                 ...prev,
-                cycle: prev.cycle?.status === 'running' ? null : (prev.cycle || null)
+                queueDraining: hasQueue ? !!prev.queueDraining : false,
+                cycle: dropCycle ? null : prevCycle
             };
             nextMonitors[id] = mon;
-            const manualPending = mon.cycle?.manual && ['retrying', 'verifying'].includes(mon.cycle.status);
+            const manualPending = mon.cycle?.manual && ['retrying', 'verifying'].includes(mon.cycle.status) && isCycleActive(mon.cycle, now);
             if (mon.running || mon.queueDraining || manualPending) {
                 await chrome.alarms.create(alarmNameForPlatform(id), { delayInMinutes: 0.5, periodInMinutes: 0.5 });
             } else {

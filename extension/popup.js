@@ -1,4 +1,4 @@
-import { PLATFORMS, PLATFORM_IDS, detectPlatformFromUrl, getPlatform } from './core.js';
+import { PLATFORMS, PLATFORM_IDS, detectPlatformFromUrl, getPlatform, isCycleActive } from './core.js';
 import { countdownView, countdownText } from './timers.js';
 
 const $ = id => document.getElementById(id);
@@ -24,6 +24,7 @@ let state = null;
 let windowId = null;
 let activePlatform = 'chatgpt';
 let busy = false;
+let refreshSeq = 0;
 let refreshTimer = null;
 let feedbackTimer = null;
 let suppressStorageUntil = 0;
@@ -214,10 +215,25 @@ function renderQueue() {
     $('queueCount').textContent = `(${queue.length})`;
     $('clearQueueBtn').hidden = queue.length === 0;
 
+    const normUrl = u => {
+        try {
+            const p = new URL(u);
+            return `${p.hostname.toLowerCase()}${p.pathname.replace(/\/+$/, '')}`;
+        } catch {
+            return '';
+        }
+    };
     const tabLookup = new Map(allTabs.map(t => [t.id, t]));
+    const findLiveTab = item => {
+        if (item.targetTabId === null) return null;
+        const direct = tabLookup.get(item.targetTabId);
+        if (direct) return direct;
+        const wanted = item.targetUrl ? normUrl(item.targetUrl) : '';
+        return wanted ? (allTabs.find(t => normUrl(t.url) === wanted) || null) : null;
+    };
     const listSig = `${busy}|${queue.map(item => {
-        const liveTab = item.targetTabId !== null ? tabLookup.get(item.targetTabId) : null;
-        return `${item.id}:${item.status}:${item.targetTabId}:${liveTab?.title || item.targetTitle}:${item.text}`;
+        const liveTab = findLiveTab(item);
+        return `${item.id}:${item.status}:${item.targetTabId}:${liveTab ? `${liveTab.id}:${liveTab.isCurrentWindow}:${liveTab.windowNumber}:${liveTab.title}` : `closed:${item.targetTitle}`}:${item.text}`;
     }).join('|')}`;
     if (listSig === lastQueueListSig) return;
     const hadPrevious = lastQueueListSig !== '';
@@ -253,10 +269,7 @@ function renderQueue() {
 
         const targetPill = document.createElement('span');
         targetPill.className = 'pill target';
-        const normUrl = u => { try { const p = new URL(u); return `${p.hostname.toLowerCase()}${p.pathname.replace(/\/+$/, '')}`; } catch { return ''; } };
-        const liveTab = item.targetTabId !== null
-            ? (tabLookup.get(item.targetTabId) || (item.targetUrl ? allTabs.find(t => normUrl(t.url) === normUrl(item.targetUrl)) : null))
-            : null;
+        const liveTab = findLiveTab(item);
         if (item.targetTabId === null) {
             targetPill.textContent = 'New chat';
         } else if (liveTab) {
@@ -490,9 +503,10 @@ function renderLogs(logs) {
 function render(nextState, syncForm = false) {
     state = nextState;
     const running = state.monitor.running;
-    const active = (state.monitor.cycle && ['running', 'retrying', 'verifying'].includes(state.monitor.cycle.status)) || state.monitor.queueDraining;
+    const draining = !!state.monitor.queueDraining && (state.messageQueue || []).length > 0;
+    const active = isCycleActive(state.monitor.cycle) || draining;
 
-    const badgeLabel = state.monitor.queueDraining ? 'Draining' : active ? 'Checking' : running ? 'Running' : 'Stopped';
+    const badgeLabel = draining ? 'Draining' : active ? 'Checking' : running ? 'Running' : 'Stopped';
     const badgeTextEl = $('stateBadgeText');
     if (badgeTextEl) badgeTextEl.textContent = badgeLabel;
     else $('stateBadge').textContent = badgeLabel;
@@ -504,6 +518,7 @@ function render(nextState, syncForm = false) {
     $('syncBtn').disabled = busy;
     $('saveBtn').disabled = busy;
     $('addQueueBtn').disabled = busy;
+    for (const btn of document.querySelectorAll('.platform-tab')) btn.disabled = busy;
 
     if (syncForm) {
         $('windowMinutes').value = state.settings.windowMinutes;
@@ -519,26 +534,33 @@ function render(nextState, syncForm = false) {
     if (Array.isArray(state.logs)) renderLogs(state.logs);
 }
 
-async function checkHostPermissions() {
+async function checkHostPermissions(expectedPlatform = activePlatform) {
     if (!chrome.permissions?.contains) return;
-    const meta = getPlatform(activePlatform);
+    const meta = getPlatform(expectedPlatform);
     try {
         const origins = Array.isArray(meta.origins) && meta.origins.length ? [...meta.origins] : [meta.checkOrigin];
         const granted = await chrome.permissions.contains({ origins });
-        $('permText').innerHTML = `Site access to <strong>${meta.domainsLabel}</strong> is not granted.`;
+        if (expectedPlatform !== activePlatform) return;
+        const permText = $('permText');
+        const strong = document.createElement('strong');
+        strong.textContent = meta.domainsLabel;
+        permText.replaceChildren('Site access to ', strong, ' is not granted.');
         $('permBanner').hidden = granted;
     } catch { /* ignore */ }
 }
 
 async function refresh(syncForm = false) {
     clearTimeout(refreshTimer);
-    const data = await call('GET_STATUS', { windowId, includeLogs: true });
+    const seq = ++refreshSeq;
+    const targetPlatform = activePlatform;
+    const data = await call('GET_STATUS', { platform: targetPlatform, windowId, includeLogs: true });
+    if (seq !== refreshSeq || targetPlatform !== activePlatform) return;
     render(data, syncForm);
-    await checkHostPermissions();
+    await checkHostPermissions(targetPlatform);
 }
 
 async function switchPlatform(nextPlatform) {
-    if (!(nextPlatform in PLATFORMS) || nextPlatform === activePlatform) return;
+    if (busy || !(nextPlatform in PLATFORMS) || nextPlatform === activePlatform) return;
     activePlatform = nextPlatform;
     resetRenderCaches();
     showFeedback('');
@@ -549,7 +571,7 @@ async function switchPlatform(nextPlatform) {
         panel.classList.add('panel-swap');
     }
     suppressStorageUntil = Date.now() + 600;
-    await call('SET_ACTIVE_PLATFORM');
+    await call('SET_ACTIVE_PLATFORM', { platform: nextPlatform });
     await refresh(true);
 }
 
@@ -559,6 +581,7 @@ async function runAction(fn, message, { lockButtons = true } = {}) {
     suppressStorageUntil = Date.now() + 1000;
     if (lockButtons) {
         for (const id of ['startBtn', 'stopBtn', 'runNowBtn', 'scanBtn', 'syncBtn', 'saveBtn', 'addQueueBtn']) $(id).disabled = true;
+        for (const btn of document.querySelectorAll('.platform-tab')) btn.disabled = true;
     }
     showFeedback('');
     try {
@@ -706,19 +729,20 @@ $('saveBtn').addEventListener('click', () => runAction(
 ));
 
 $('copyLogsBtn')?.addEventListener('click', async () => {
-    const logs = state?.logs || [];
+    const targetPlatform = activePlatform;
+    const logs = await call('GET_LOGS', { platform: targetPlatform, limit: 50 }).catch(() => state?.logs || []);
     if (!logs.length) return showFeedback('No activity logs to copy.', true);
-    const lines = logs.slice(0, 20).map(e => {
+    const lines = logs.slice(0, 50).map(e => {
         const [label] = LOG_META[e.code] || [e.code];
         const ts = formatShortTime(e.timestamp);
         const tabPart = e.title || e.url ? ` | tab=${e.title || ''} (${e.url || ''})` : '';
         const dbgPart = e.debug ? `\n  [debug] ${e.debug}` : '';
         return `[${ts}] ${label}${tabPart}\n  ${e.detail || ''}${dbgPart}`;
     });
-    const text = `AI 5h Window (${activePlatform}) logs:\n${lines.join('\n')}`;
+    const text = `AI 5h Window (${targetPlatform}) logs:\n${lines.join('\n')}`;
     try {
         await navigator.clipboard.writeText(text);
-        showFeedback(`Copied ${logs.length} log entr${logs.length === 1 ? 'y' : 'ies'} to clipboard.`);
+        showFeedback(`Copied ${lines.length} log entr${lines.length === 1 ? 'y' : 'ies'} to clipboard.`);
     } catch {
         showFeedback('Could not access clipboard.', true);
     }

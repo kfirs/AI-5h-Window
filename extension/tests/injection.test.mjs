@@ -384,7 +384,54 @@ test('Detects deeply nested banners (>12 levels), ChatGPT turn-level error cards
     // 3. Interrupted chat showing "Continue generating" button -> detected as paused so it sends "proceed" instead of "hi"
     const contRoot = new FakeEl('body');
     const contMain = contRoot.append(new FakeEl('main'));
-    contMain.append(new FakeEl('button', {}, 'Continue generating'));
+    contMain.append(new FakeEl('button', { 'aria-label': 'Continue generating', title: 'Continue generating' }, 'Continue generating'));
     const contRes = await runInjected(contRoot, '', 'rate_limit_check', 'chatgpt', 'https://chatgpt.com/c/stopped');
     assert.equal(contRes.code, 'RATE_LIMITED');
+});
+
+test('Matches multi-attribute Stop/Send buttons, multi-paragraph verify bubbles, Shadow DOM quota banners, and ping RATE_LIMITED', async () => {
+    // 1. Multi-paragraph user message bubble with avatar initials + Edit button confirms in verify mode
+    const verifyRoot = new FakeEl('body');
+    const vMain = verifyRoot.append(new FakeEl('main'));
+    const bubble = vMain.append(new FakeEl('div', { 'data-testid': 'user-message' }));
+    bubble.append(new FakeEl('span', {}, 'KF'));
+    bubble.append(new FakeEl('p', {}, 'Step 1: audit the auth service'));
+    bubble.append(new FakeEl('p', {}, 'Step 2: add regression tests'));
+    bubble.append(new FakeEl('button', {}, 'Edit'));
+    bubble.innerText = 'KF\nStep 1: audit the auth service\n\nStep 2: add regression tests\nEdit';
+    bubble.textContent = bubble.innerText;
+
+    const vRes = await runInjected(verifyRoot, 'Step 1: audit the auth service\nStep 2: add regression tests', 'verify', 'claude', 'https://claude.ai/chat/v1');
+    assert.equal(vRes.code, 'DELIVERY_CONFIRMED');
+
+    // 2. Shadow DOM banner ("You have no messages remaining" / "Resource has been exhausted") + ping mode reports RATE_LIMITED when composer is missing
+    const shadowBody = new FakeEl('body');
+    const host = shadowBody.append(new FakeEl('chat-app'));
+    const shadow = new FakeEl('shadow-root');
+    host.shadowRoot = shadow;
+    const sMain = shadow.append(new FakeEl('main'));
+    sMain.append(new FakeEl('div', { class: 'callout-card' }, 'Resource has been exhausted (e.g. check quota). Resets in 2 hours.'));
+    // Non-text file input must NOT be mistaken for a chat composer
+    sMain.append(new FakeEl('input', { type: 'file', 'aria-label': 'Ask anything attachment' }));
+
+    const pingLocked = await runInjected(shadowBody, 'hi', 'ping', 'gemini', 'https://antigravity.google.com/remote/abc');
+    assert.equal(pingLocked.code, 'RATE_LIMITED');
+    assert.match(pingLocked.bannerText, /resource has been exhausted/i);
+
+    // 3. Icon send button with both aria-label, title, and ligature text ("arrow_upward") + Stop button with aria-label & text
+    const iconRoot = new FakeEl('body');
+    const iMain = iconRoot.append(new FakeEl('main'));
+    const wrap = iMain.append(new FakeEl('div', { class: 'composer-box' }));
+    const ta = wrap.append(new FakeEl('textarea', { placeholder: 'Type prompt' }));
+    const sendIconBtn = wrap.append(new FakeEl('button', { title: 'Submit' }, 'arrow_upward'));
+    let clicked = 0;
+    sendIconBtn.addEventListener('click', () => { clicked++; ta.value = ''; });
+
+    const iconSent = await runInjected(iconRoot, 'hi', 'ping', 'gemini', 'https://antigravity.google.com/remote/abc');
+    assert.equal(iconSent.code, 'SENT');
+    assert.equal(clicked, 1);
+
+    wrap.append(new FakeEl('button', { 'aria-label': 'Stop response' }, 'Stop'));
+    const busyMultiAttr = await runInjected(iconRoot, 'hi', 'ping', 'gemini', 'https://antigravity.google.com/remote/abc');
+    assert.equal(busyMultiAttr.code, 'BUSY');
 });
