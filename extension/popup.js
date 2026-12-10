@@ -253,7 +253,10 @@ function renderQueue() {
 
         const targetPill = document.createElement('span');
         targetPill.className = 'pill target';
-        const liveTab = item.targetTabId !== null ? tabLookup.get(item.targetTabId) : null;
+        const normUrl = u => { try { const p = new URL(u); return `${p.hostname.toLowerCase()}${p.pathname.replace(/\/+$/, '')}`; } catch { return ''; } };
+        const liveTab = item.targetTabId !== null
+            ? (tabLookup.get(item.targetTabId) || (item.targetUrl ? allTabs.find(t => normUrl(t.url) === normUrl(item.targetUrl)) : null))
+            : null;
         if (item.targetTabId === null) {
             targetPill.textContent = 'New chat';
         } else if (liveTab) {
@@ -590,7 +593,10 @@ async function submitQueuedMessage() {
         const res = await call('ADD_QUEUED_MESSAGE', { windowId, text, targetTabId, targetWindowId: windowId });
         $('queueInput').value = '';
         return res;
-    }, res => `Queued for ${getPlatform(activePlatform).name} (${res.count} total).`);
+    }, res => {
+        const base = `Queued for ${getPlatform(activePlatform).name} (${res.count} total).`;
+        return state?.monitor?.running ? base : `${base} Timer is stopped — click Start or Sync to send on reset.`;
+    });
 }
 
 $('addQueueBtn').addEventListener('click', submitQueuedMessage);

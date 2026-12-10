@@ -210,18 +210,44 @@ async function saveSettings(platformId, rawSettings) {
     });
 }
 
+function normalizeTabUrlKey(url) {
+    try {
+        const u = new URL(url);
+        return `${u.hostname.toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
+    } catch {
+        return '';
+    }
+}
+
+async function resolveLiveTab(platformId, tabId, fallbackUrl = null) {
+    const p = normalizePlatform(platformId);
+    if (Number.isInteger(tabId)) {
+        const direct = await chrome.tabs.get(tabId).catch(() => null);
+        if (direct && isPlatformUrl(direct.url, p)) return direct;
+    }
+    const wantedKey = normalizeTabUrlKey(fallbackUrl);
+    if (wantedKey) {
+        const tabs = await platformTabs(p);
+        const byUrl = tabs.find(t => normalizeTabUrlKey(t.url) === wantedKey);
+        if (byUrl) return byUrl;
+    }
+    return null;
+}
+
 async function setPingTab(platformId, tabId) {
     const p = normalizePlatform(platformId);
     const meta = getPlatform(p);
     let normalized = null;
+    let pingTabUrl = null;
     if (tabId !== null && tabId !== undefined && tabId !== '') {
         const id = Number(tabId);
         if (!Number.isInteger(id)) throw new Error('Invalid tab ID.');
         const tab = await chrome.tabs.get(id);
         if (!isPlatformUrl(tab.url, p)) throw new Error(`Selected tab is not a ${meta.name} tab.`);
         normalized = id;
+        pingTabUrl = tab.url || null;
     }
-    await savePlatformMonitor(p, current => ({ ...current, pingTabId: normalized }));
+    await savePlatformMonitor(p, current => ({ ...current, pingTabId: normalized, pingTabUrl }));
     return { pingTabId: normalized };
 }
 
@@ -244,6 +270,7 @@ async function setNextReset(platformId, { dueAt = null, remainingMinutes = null 
             scheduleReason: 'manual_sync',
             cycle: null,
             pingTabId: Number.isInteger(prev.pingTabId) ? prev.pingTabId : null,
+            pingTabUrl: prev.pingTabUrl || null,
             rateLimitedTabs: prev.rateLimitedTabs && typeof prev.rateLimitedTabs === 'object' ? prev.rateLimitedTabs : {},
             settings
         };
@@ -265,6 +292,7 @@ async function addQueuedMessage(platformId, windowId, { text, targetTabId = null
     let resolvedTabId = null;
     let resolvedWindowId = Number.isInteger(Number(targetWindowId)) ? Number(targetWindowId) : (Number.isInteger(windowId) ? windowId : null);
     let targetTitle = 'New chat';
+    let targetUrl = null;
     if (targetTabId !== null && targetTabId !== undefined && targetTabId !== '' && targetTabId !== 'new_chat') {
         const id = Number(targetTabId);
         if (!Number.isInteger(id)) throw new Error('Invalid target tab.');
@@ -273,6 +301,7 @@ async function addQueuedMessage(platformId, windowId, { text, targetTabId = null
         resolvedTabId = tab.id;
         resolvedWindowId = tab.windowId;
         targetTitle = tab.title || meta.name;
+        targetUrl = tab.url || null;
     }
     const item = {
         id: crypto.randomUUID(),
@@ -281,16 +310,18 @@ async function addQueuedMessage(platformId, windowId, { text, targetTabId = null
         targetTabId: resolvedTabId,
         targetWindowId: resolvedWindowId,
         targetTitle,
+        targetUrl,
         createdAt: Date.now(),
         status: 'queued',
         tries: 0,
         verifyTries: 0,
         createdTabId: null,
-        reloadedOnce: false
+        reloadedOnce: false,
+        awaitingUnlock: false
     };
     const queue = await savePlatformQueue(p, current => [...current, item]);
     const preview = cleaned.length > 50 ? `${cleaned.slice(0, 50)}…` : cleaned;
-    await logEvent(p, { tabId: resolvedTabId, title: targetTitle, code: 'QUEUED_ADDED', detail: `Queued for 5h reset: "${preview}"` });
+    await logEvent(p, { tabId: resolvedTabId, title: targetTitle, url: targetUrl, code: 'QUEUED_ADDED', detail: `Queued for 5h reset: "${preview}"` });
     return { item, count: queue.length };
 }
 
@@ -356,7 +387,12 @@ async function getStatus(platformId, windowId, { includeLogs = true } = {}) {
     const rateLimitedTabs = Object.values(monitor.rateLimitedTabs || {})
         .filter(entry => entry && liveIds.has(entry.tabId))
         .sort((a, b) => (a.detectedAt || 0) - (b.detectedAt || 0));
-    const pingTabId = Number.isInteger(monitor.pingTabId) && liveIds.has(monitor.pingTabId) ? monitor.pingTabId : null;
+    const pingByUrl = !liveIds.has(monitor.pingTabId) && monitor.pingTabUrl
+        ? allTabs.find(t => normalizeTabUrlKey(t.url) === normalizeTabUrlKey(monitor.pingTabUrl))
+        : null;
+    const pingTabId = Number.isInteger(monitor.pingTabId) && liveIds.has(monitor.pingTabId)
+        ? monitor.pingTabId
+        : (pingByUrl ? pingByUrl.id : null);
 
     const platformSummaries = Object.fromEntries(PLATFORM_IDS.map(id => {
         const m = state.platformMonitors[id];
@@ -621,13 +657,13 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
 
     const preview = text => (text.length > 55 ? `${text.slice(0, 55)}…` : text);
 
-    for (const item of heads) {
+    for (let item of heads) {
         if (item.status === 'verifying') {
             const targetId = item.createdTabId || item.targetTabId;
-            const tab = Number.isInteger(targetId) ? await chrome.tabs.get(targetId).catch(() => null) : null;
-            if (!tab || !isPlatformUrl(tab.url, p)) {
+            const tab = await resolveLiveTab(p, targetId, item.targetUrl);
+            if (!tab) {
                 removedIds.add(item.id);
-                await logEvent(p, { tabId: targetId, title: item.targetTitle, code: 'QUEUED_SKIPPED', detail: `Target tab closed while verifying queued message: "${preview(item.text)}"` });
+                await logEvent(p, { tabId: targetId, title: item.targetTitle, url: item.targetUrl, code: 'QUEUED_SKIPPED', detail: `Target tab closed while verifying queued message: "${preview(item.text)}"` });
                 continue;
             }
             handledTabIds.add(tab.id);
@@ -637,14 +673,14 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
                 sentCount++;
                 lastSentMap[String(tab.id)] = Date.now();
                 clearedRlTabs.push(tab.id);
-                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_SENT', detail: `Verified queued message: "${preview(item.text)}"` });
+                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, code: 'QUEUED_SENT', detail: `Verified queued message: "${preview(item.text)}"` });
             } else {
                 const verifyTries = (item.verifyTries || 0) + 1;
                 if (verifyTries >= MAX_VERIFY_RETRIES) {
                     removedIds.add(item.id);
-                    await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_BLOCKED', detail: `Could not verify queued message after ${verifyTries} checks: "${preview(item.text)}"` });
+                    await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, debug: check.debug, code: 'QUEUED_BLOCKED', detail: `Could not verify queued message after ${verifyTries} checks: "${preview(item.text)}"` });
                 } else {
-                    updatedItems.set(item.id, { ...item, verifyTries });
+                    updatedItems.set(item.id, { ...item, targetTabId: item.targetTabId !== null ? tab.id : null, verifyTries });
                     verifying = true;
                 }
             }
@@ -653,11 +689,15 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
 
         let tab = null;
         if (item.targetTabId !== null) {
-            tab = await chrome.tabs.get(item.targetTabId).catch(() => null);
-            if (!tab || !isPlatformUrl(tab.url, p)) {
+            tab = await resolveLiveTab(p, item.targetTabId, item.targetUrl);
+            if (!tab) {
                 removedIds.add(item.id);
-                await logEvent(p, { tabId: item.targetTabId, title: item.targetTitle, code: 'QUEUED_SKIPPED', detail: `Target tab was closed; skipped queued message: "${preview(item.text)}"` });
+                await logEvent(p, { tabId: item.targetTabId, title: item.targetTitle, url: item.targetUrl, code: 'QUEUED_SKIPPED', detail: `Target tab was closed; skipped queued message: "${preview(item.text)}"` });
                 continue;
+            }
+            if (tab.id !== item.targetTabId) {
+                item = { ...item, targetTabId: tab.id, targetWindowId: tab.windowId, targetTitle: tab.title || item.targetTitle, targetUrl: tab.url || item.targetUrl };
+                updatedItems.set(item.id, item);
             }
         } else {
             if (Number.isInteger(item.createdTabId)) {
@@ -689,12 +729,13 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
 
         handledTabIds.add(tab.id);
         const now = Date.now();
-        if (!isResetTrigger && now - (Number(lastSentMap[String(tab.id)]) || 0) < QUEUE_TAB_COOLDOWN_MS) {
+        const isUnlocking = isResetTrigger || !!item.awaitingUnlock;
+        if (!isUnlocking && now - (Number(lastSentMap[String(tab.id)]) || 0) < QUEUE_TAB_COOLDOWN_MS) {
             waitingBusy = true;
             continue;
         }
 
-        const mode = item.targetTabId === null ? 'ping' : (isResetTrigger ? 'proceed' : 'queued');
+        const mode = item.targetTabId === null ? 'ping' : (isUnlocking ? 'proceed' : 'queued');
         const res = await performTab(tab, item.text, mode, p);
 
         if (res.code === 'SENT') {
@@ -702,7 +743,7 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
             sentCount++;
             lastSentMap[String(tab.id)] = Date.now();
             clearedRlTabs.push(tab.id);
-            await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_SENT', detail: `Sent queued message: "${preview(item.text)}"` });
+            await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, code: 'QUEUED_SENT', detail: `Sent queued message: "${preview(item.text)}"` });
         } else if (res.code === 'BUSY') {
             const busyTries = (item.busyTries || 0) + 1;
             if (busyTries >= 40) {
@@ -713,11 +754,11 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
                 waitingBusy = true;
             }
         } else if (res.sendClicked || res.code === 'SEND_NOT_ACCEPTED') {
-            updatedItems.set(item.id, { ...item, status: 'verifying', verifyTries: 0 });
+            updatedItems.set(item.id, { ...item, status: 'verifying', verifyTries: 0, awaitingUnlock: false });
             verifying = true;
-            await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'WAITING', detail: 'Clicked Send for queued message; verifying delivery in 30s.' });
+            await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, debug: res.debug, code: 'WAITING', detail: 'Clicked Send for queued message; verifying delivery in 30s.' });
         } else if (res.code === 'RATE_LIMITED' || res.code === 'DISABLED') {
-            if (!isResetTrigger) {
+            if (!isUnlocking) {
                 hitNewRateLimit = true;
                 const parsedReset = parseRateLimitResetAt(res.bannerText || res.detail || '', Date.now());
                 if (parsedReset && (!bestBannerResetAt || parsedReset < bestBannerResetAt)) bestBannerResetAt = parsedReset;
@@ -730,7 +771,7 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
                     userMessageCount: Number.isFinite(res.userMessageCount) ? res.userMessageCount : null,
                     resetAtHint: parsedReset
                 });
-                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'QUEUED_PAUSED', detail: 'Hit rate limit mid-queue; remaining message(s) saved for next 5h reset.' });
+                await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, code: 'QUEUED_PAUSED', detail: 'Hit rate limit mid-queue; remaining message(s) saved for next 5h reset.' });
             } else {
                 const tries = (item.tries || 0) + 1;
                 if (tries < MAX_RETRIES) {
@@ -739,10 +780,10 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
                         try {
                             await chrome.tabs.reload(tab.id);
                             reloadedOnce = true;
-                            await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, code: 'RELOADED', detail: 'Reloaded tab once to clear stale rate-limit lock for queued message.' });
+                            await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, code: 'RELOADED', detail: 'Reloaded tab once to clear stale rate-limit lock for queued message.' });
                         } catch { /* continue retry */ }
                     }
-                    updatedItems.set(item.id, { ...item, tries, reloadedOnce });
+                    updatedItems.set(item.id, { ...item, tries, reloadedOnce, awaitingUnlock: true });
                     needsResetRetry = true;
                     await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, debug: res.debug, code: 'WAITING', detail: `Tab still locked (${res.code}, try ${tries}/${MAX_RETRIES}); retrying queued message in 30s.` });
                 } else {
@@ -753,7 +794,15 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
         } else {
             const tries = (item.tries || 0) + 1;
             if (tries < MAX_RETRIES) {
-                updatedItems.set(item.id, { ...item, tries });
+                let reloadedOnce = !!item.reloadedOnce;
+                if (res.code === 'NO_COMPOSER' && tries === 2 && !reloadedOnce && typeof chrome.tabs.reload === 'function') {
+                    try {
+                        await chrome.tabs.reload(tab.id);
+                        reloadedOnce = true;
+                        await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, code: 'RELOADED', detail: 'Reloaded tab once after NO_COMPOSER for queued message.' });
+                    } catch { /* continue retry */ }
+                }
+                updatedItems.set(item.id, { ...item, tries, reloadedOnce, awaitingUnlock: isUnlocking });
                 needsResetRetry = true;
                 await logEvent(p, { tabId: tab.id, title: tab.title || item.targetTitle, url: tab.url, debug: res.debug, code: 'WAITING', detail: `Queued message not ready (${res.code}, try ${tries}/${MAX_RETRIES}); retrying in 30s.` });
             } else {
@@ -999,9 +1048,9 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
         const candidate = await chrome.tabs.get(existing.targetTabId).catch(() => null);
         if (candidate && isPlatformUrl(candidate.url, p)) pingTab = candidate;
     }
-    if (!pingTab && !stickyBroken && Number.isInteger(pingTabId)) {
-        const candidate = await chrome.tabs.get(pingTabId).catch(() => null);
-        if (candidate && isPlatformUrl(candidate.url, p)) pingTab = candidate;
+    if (!pingTab && !stickyBroken && (Number.isInteger(pingTabId) || latestMon.pingTabUrl)) {
+        const candidate = await resolveLiveTab(p, pingTabId, latestMon.pingTabUrl);
+        if (candidate) pingTab = candidate;
     }
     if (!pingTab) {
         const brokenId = stickyBroken ? existing.targetTabId : null;

@@ -288,3 +288,49 @@ test('Repeated "hi" in verifying mode does not falsely confirm without userMessa
     assert.equal(verifyCount, 1);
     assert.equal(st.monitor.cycle.status, 'verifying');
 }));
+
+test('Queued messages for 2 tabs survive browser restart (new tab IDs matched by URL) and handle stale lock on Tab 2', () => withClock(async clock => {
+    const stub = mockChrome({
+        101: [
+            { id: 70, windowId: 101, title: 'Chat A', url: 'https://chatgpt.com/c/alpha', status: 'complete' },
+            { id: 71, windowId: 101, title: 'Chat B', url: 'https://chatgpt.com/c/beta', status: 'complete' }
+        ]
+    });
+    await import('../background.js?v3-two-tab-queue');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    await call({ type: 'START', platform: 'chatgpt', settings: { windowMinutes: 300 } });
+    await call({ type: 'ADD_QUEUED_MESSAGE', platform: 'chatgpt', windowId: 101, targetTabId: 70, text: 'Task for Tab A' });
+    await call({ type: 'ADD_QUEUED_MESSAGE', platform: 'chatgpt', windowId: 101, targetTabId: 71, text: 'Task for Tab B' });
+
+    // Simulate browser restart: Chrome restores the exact same 2 URLs with brand-new tab IDs 700 & 701!
+    stub.tabSets[101] = [
+        { id: 700, windowId: 101, title: 'Chat A', url: 'https://chatgpt.com/c/alpha', status: 'complete' },
+        { id: 701, windowId: 101, title: 'Chat B', url: 'https://chatgpt.com/c/beta', status: 'complete' }
+    ];
+
+    // On reset: Tab A (700) sends immediately, while Tab B (701) still has a stale rate-limit banner for 2 tries (reloads on try 2, succeeds on try 3)
+    let tabBAttempts = 0;
+    stub.proceedReplies.set(700, { code: 'SENT', detail: 'Sent to A' });
+    stub.proceedReplies.set(701, () => {
+        tabBAttempts++;
+        if (tabBAttempts <= 2) return { code: 'RATE_LIMITED', bannerText: '5-hour limit reached' };
+        return { code: 'SENT', detail: 'Sent to B after unlock' };
+    });
+
+    // Reset fires at t = 300m: Tab A sends, Tab B enters awaitingUnlock + queueDraining = true
+    clock.setMinutes(300);
+    await stub.alarm('chatgpt');
+    assert.ok(stub.histories.some(h => h.tabId === 700 && h.message === 'Task for Tab A'));
+    assert.equal((await call({ type: 'GET_STATUS', platform: 'chatgpt', windowId: 101 })).messageQueue.length, 1);
+
+    // Follow-up drain ticks at t = 301m (try 2 -> reloads Tab B!) and t = 302m (try 3 -> sends to Tab B!)
+    clock.setMinutes(301);
+    await stub.alarm('chatgpt');
+    assert.ok(stub.histories.some(h => h.type === 'reload' && h.tabId === 701));
+
+    clock.setMinutes(302);
+    await stub.alarm('chatgpt');
+    assert.ok(stub.histories.some(h => h.tabId === 701 && h.message === 'Task for Tab B'));
+    assert.equal((await call({ type: 'GET_STATUS', platform: 'chatgpt', windowId: 101 })).messageQueue.length, 0);
+}));
