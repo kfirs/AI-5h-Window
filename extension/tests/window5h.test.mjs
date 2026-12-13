@@ -238,7 +238,7 @@ test('Manual RUN_NOW failure preserves future manual_sync schedule, and stuck pi
     assert.equal(afterFail.monitor.nextResetAt, synced.nextResetAt);
     assert.equal(afterFail.monitor.scheduleReason, 'manual_sync');
 
-    // 2. Open two tabs: tab 50 is broken (NO_COMPOSER even after reload), tab 51 is healthy
+    // 2. Open two tabs: tab 50 is broken (NO_COMPOSER), tab 51 is healthy -> immediately falls back to tab 51 in the SAME check!
     stub.tabSets[101] = [
         { id: 50, windowId: 101, title: 'Broken Tab', url: 'https://chatgpt.com/c/broken', status: 'complete' },
         { id: 51, windowId: 101, title: 'Healthy Tab', url: 'https://chatgpt.com/c/good', status: 'complete' }
@@ -248,19 +248,11 @@ test('Manual RUN_NOW failure preserves future manual_sync schedule, and stuck pi
     stub.pingReplies.set(50, { code: 'NO_COMPOSER', detail: 'No box' });
     stub.pingReplies.set(51, { code: 'SENT', detail: 'OK' });
 
-    // Pin broken tab 50 -> tries 1, 2 (reloads), 3 (still broken) -> try 4 falls back to healthy tab 51!
     await call({ type: 'SET_PING_TAB', platform: 'chatgpt', tabId: 50 });
     clock.setMinutes(240);
     await stub.alarm('chatgpt');
-    clock.setMinutes(241);
-    await stub.alarm('chatgpt');
-    clock.setMinutes(242);
-    await stub.alarm('chatgpt');
-    clock.setMinutes(243);
-    await stub.alarm('chatgpt');
 
-    assert.ok(stub.histories.some(h => h.type === 'reload' && h.tabId === 50));
-    assert.ok(stub.histories.some(h => h.type === 'ping' && h.tabId === 51 && h.message === 'hi'));
+    assert.deepEqual(stub.histories.filter(h => h.type === 'ping').map(h => h.tabId), [50, 51]);
 }));
 
 test('Repeated "hi" in verifying mode does not falsely confirm without userMessageCount increase', () => withClock(async clock => {
@@ -438,4 +430,54 @@ test('Skips chatgpt.com/plugins (even if previously pinned) and wakes a sleeping
     assert.equal(onlyPlugins.code, 'NO_OPEN_TAB');
     const logs = await call({ type: 'GET_LOGS', platform: 'chatgpt', limit: 5 });
     assert.match(logs[0].detail, /skipped non-chat page: chatgpt\.com\/plugins/);
+}));
+
+test('Ping cascades across every open chat tab until one succeeds, or stops cleanly after trying and reloading all chats', () => withClock(async clock => {
+    const stub = mockChrome({
+        101: [
+            { id: 95, windowId: 101, title: 'Chat 1 NoBox', url: 'https://chatgpt.com/c/one', status: 'complete' },
+            { id: 96, windowId: 101, title: 'Chat 2 Modal', url: 'https://chatgpt.com/c/two', status: 'complete' },
+            { id: 97, windowId: 101, title: 'Chat 3 Busy', url: 'https://chatgpt.com/c/three', status: 'complete' },
+            { id: 98, windowId: 202, title: 'Chat 4 Ready', url: 'https://chatgpt.com/c/four', status: 'complete' }
+        ]
+    });
+    await import('../background.js?v3-ping-cascade-all');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    stub.pingReplies.set(95, { code: 'NO_COMPOSER', detail: 'Missing composer' });
+    stub.pingReplies.set(96, { code: 'MODAL', detail: 'Dialog open' });
+    stub.pingReplies.set(97, { code: 'BUSY', detail: 'Generating' });
+    stub.pingReplies.set(98, { code: 'SENT', detail: 'Delivered' });
+
+    // Cycle 1: walks 95 -> 96 -> 97 -> 98 in a single check and succeeds on 98!
+    const res1 = await call({ type: 'RUN_NOW', platform: 'chatgpt' });
+    assert.equal(res1.action, 'ping');
+    assert.equal(res1.sentCount, 1);
+    assert.deepEqual(res1.tabIds, [98]);
+    assert.equal(res1.triedCount, 4);
+    assert.deepEqual(stub.histories.filter(h => h.type === 'ping').map(h => h.tabId), [95, 96, 97, 98]);
+
+    // Cycle 2: when ALL open chats fail with NO_COMPOSER even after reload, tries every chat, reloads them once on try 2, and stops cleanly on try 3!
+    stub.tabSets[101] = [
+        { id: 95, windowId: 101, title: 'Broken A', url: 'https://chatgpt.com/c/one', status: 'complete' },
+        { id: 96, windowId: 101, title: 'Broken B', url: 'https://chatgpt.com/c/two', status: 'complete' }
+    ];
+    stub.pingReplies.set(95, { code: 'NO_COMPOSER', detail: 'Still missing' });
+    stub.pingReplies.set(96, { code: 'NO_COMPOSER', detail: 'Still missing' });
+
+    await call({ type: 'START', platform: 'chatgpt', settings: { windowMinutes: 300 } });
+    clock.setMinutes(300);
+    await stub.alarm('chatgpt'); // Try 1: tries 95 & 96 -> retrying
+    clock.setMinutes(301);
+    await stub.alarm('chatgpt'); // Try 2: tries 95 & 96 -> reloads both 95 & 96 -> retrying
+    clock.setMinutes(302);
+    await stub.alarm('chatgpt'); // Try 3: tries 95 & 96 after reload -> all exhausted -> blocked!
+
+    assert.ok(stub.histories.some(h => h.type === 'reload' && h.tabId === 95));
+    assert.ok(stub.histories.some(h => h.type === 'reload' && h.tabId === 96));
+    const st = await call({ type: 'GET_STATUS', platform: 'chatgpt', windowId: 101 });
+    assert.equal(st.monitor.cycle.status, 'completed');
+    assert.equal(st.monitor.cycle.action, 'blocked');
+    const logs = await call({ type: 'GET_LOGS', platform: 'chatgpt', limit: 3 });
+    assert.match(logs[0].detail, /trying all 2 open ChatGPT tabs/);
 }));
