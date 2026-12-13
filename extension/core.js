@@ -80,6 +80,40 @@ export function isPlatformUrl(url, platformId) {
     return detectPlatformFromUrl(url) === normalizePlatform(platformId);
 }
 
+export function isNonChatPlatformUrl(url, platformId = null) {
+    const detected = detectPlatformFromUrl(url);
+    if (!detected) return false;
+    if (platformId && detected !== normalizePlatform(platformId)) return false;
+    try {
+        const u = new URL(url);
+        const host = u.hostname.toLowerCase();
+        const path = u.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+
+        if (detected === 'chatgpt') {
+            return /^\/(?:plugins|gpts|connectors|apps|library|settings|admin|account|pricing|upgrade|plans|auth|login|logout|invite|share|faq|terms|privacy)(?:\/|$)/.test(path)
+                || /^\/codex\/settings(?:\/|$)/.test(path);
+        }
+        if (detected === 'claude') {
+            if (path === '/projects' || path === '/chats' || path === '/recents' || path === '/artifacts') return true;
+            return /^\/(?:settings|upgrade|pricing|plans|admin|organization|login|logout|oauth|magic-link|share|invite)(?:\/|$)/.test(path);
+        }
+        if (detected === 'gemini') {
+            if (host === 'antigravity.google.com') {
+                return /^\/(?:settings|admin|account|pricing|auth|login|logout|faq|terms|privacy)(?:\/|$)/.test(path);
+            }
+            if (path === '/gems' || path.startsWith('/gems/')) return true;
+            return /^\/(?:extensions|plugins|apps|connectors|saved-info|memory|activity|scheduled-actions|updates|faq|advanced|pricing|upgrade|settings|share|about|policy)(?:\/|$)/.test(path);
+        }
+        return false;
+    } catch {
+        return false;
+    }
+}
+
+export function isChatPlatformUrl(url, platformId) {
+    return isPlatformUrl(url, platformId) && !isNonChatPlatformUrl(url, platformId);
+}
+
 export function normalizeSettings(raw = {}) {
     const integer = (value, fallback, min, max) =>
         value === '' || value === null || value === undefined || !Number.isFinite(Number(value))

@@ -1,7 +1,8 @@
 import {
     ALARM_NAME, MINUTE_MS, PLATFORMS, PLATFORM_IDS, DEFAULT_SETTINGS,
     normalizePlatform, getPlatform, alarmNameForPlatform, platformFromAlarmName,
-    isPlatformUrl, normalizeSettings, isCycleActive, isWindowResetDue, parseRateLimitResetAt,
+    isPlatformUrl, isNonChatPlatformUrl, isChatPlatformUrl,
+    normalizeSettings, isCycleActive, isWindowResetDue, parseRateLimitResetAt,
     applySettings, tabInjectionArgs, runWithConcurrency, withTimeout
 } from './core.js';
 import { MAX_LOGS_PER_SCOPE, DISPLAY_LOG_LIMIT, logIndexKey, logEntryKey } from './logs.js';
@@ -121,9 +122,11 @@ async function savePlatformQueue(platformId, updater) {
     });
 }
 
-const platformTabs = async platformId => {
+const platformTabs = async (platformId, { includeNonChat = false } = {}) => {
     const p = normalizePlatform(platformId);
-    return (await chrome.tabs.query({})).filter(tab => isPlatformUrl(tab.url, p));
+    return (await chrome.tabs.query({})).filter(tab =>
+        includeNonChat ? isPlatformUrl(tab.url, p) : isChatPlatformUrl(tab.url, p)
+    );
 };
 
 async function updateBadge(platformMonitors) {
@@ -289,9 +292,9 @@ async function resolveLiveTab(platformId, tabId, fallbackUrl = null, excludedIds
     const p = normalizePlatform(platformId);
     if (Number.isInteger(tabId)) {
         const direct = await chrome.tabs.get(tabId).catch(() => null);
-        if (direct && isPlatformUrl(direct.url, p)) return direct;
+        if (direct && isChatPlatformUrl(direct.url, p)) return direct;
     }
-    const wantedKey = normalizeTabUrlKey(fallbackUrl);
+    const wantedKey = isChatPlatformUrl(fallbackUrl, p) ? normalizeTabUrlKey(fallbackUrl) : '';
     if (wantedKey) {
         const tabs = await platformTabs(p);
         const byUrl = tabs.find(t => (!excludedIds || !excludedIds.has(t.id)) && normalizeTabUrlKey(t.url) === wantedKey);
@@ -310,6 +313,7 @@ async function setPingTab(platformId, tabId) {
         if (!Number.isInteger(id)) throw new Error('Invalid tab ID.');
         const tab = await chrome.tabs.get(id);
         if (!isPlatformUrl(tab.url, p)) throw new Error(`Selected tab is not a ${meta.name} tab.`);
+        if (isNonChatPlatformUrl(tab.url, p)) throw new Error(`Selected ${meta.name} page has no chat input box.`);
         normalized = id;
         pingTabUrl = tab.url || null;
     }
@@ -365,6 +369,7 @@ async function addQueuedMessage(platformId, windowId, { text, targetTabId = null
         if (!Number.isInteger(id)) throw new Error('Invalid target tab.');
         const tab = await chrome.tabs.get(id);
         if (!isPlatformUrl(tab.url, p)) throw new Error(`Target tab must be a ${meta.name} tab.`);
+        if (isNonChatPlatformUrl(tab.url, p)) throw new Error(`Target ${meta.name} page is not a chat page.`);
         resolvedTabId = tab.id;
         resolvedWindowId = tab.windowId;
         targetTitle = tab.title || meta.name;
@@ -590,6 +595,9 @@ async function scanRateLimits(platformId, { logSummary = true, updateScanAt = fa
     const meta = getPlatform(p);
     const tabs = await platformTabs(p);
     const scans = await runWithConcurrency(tabs, SCAN_PARALLELISM, async tab => {
+        if (tab.discarded) {
+            return { tab, res: { tabId: tab.id, title: tab.title || meta.name, url: tab.url, code: 'DISCARDED', discarded: true } };
+        }
         const res = await withTimeout(
             performTab(tab, '', 'rate_limit_check', p),
             TAB_TIMEOUT_MS,
@@ -1074,6 +1082,9 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
     liveTabsSnapshot = tabs;
     const tabsToScan = tabs.filter(tab => !handledSet.has(tab.id));
     const scans = await runWithConcurrency(tabsToScan, SCAN_PARALLELISM, async tab => {
+        if (tab.discarded) {
+            return { tab, res: { tabId: tab.id, title: tab.title || meta.name, url: tab.url, code: 'DISCARDED', discarded: true } };
+        }
         const res = await withTimeout(
             performTab(tab, '', 'rate_limit_check', p),
             TAB_TIMEOUT_MS,
@@ -1085,7 +1096,7 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
     const latestState = await readAllState();
     const latestMon = latestState.platformMonitors[p];
     const recordedMap = reconcileRateLimitedTabs(latestMon.rateLimitedTabs, tabs, p);
-    const pingByUrl = !tabs.some(t => t.id === latestMon.pingTabId) && latestMon.pingTabUrl
+    const pingByUrl = !tabs.some(t => t.id === latestMon.pingTabId) && latestMon.pingTabUrl && isChatPlatformUrl(latestMon.pingTabUrl, p)
         ? tabs.find(t => normalizeTabUrlKey(t.url) === normalizeTabUrlKey(latestMon.pingTabUrl))
         : null;
     const pingTabId = Number.isInteger(latestMon.pingTabId) && tabs.some(t => t.id === latestMon.pingTabId)
@@ -1190,39 +1201,60 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
         return { action: 'proceed', status: 'blocked', code: res.code };
     }
 
-    // Step 3: No queued messages and no paused chats waiting -> send "hi" in an existing open tab (never open a new tab).
-    let pingTab = null;
-    const stickyBroken = continuingCycle && existing?.action === 'ping' && existing?.reloadedOnce && (existing?.tries || 0) >= 3;
-    if (continuingCycle && !stickyBroken && existing?.action === 'ping' && (Number.isInteger(existing.targetTabId) || existing.targetTabUrl)) {
-        const candidate = await resolveLiveTab(p, existing.targetTabId, existing.targetTabUrl);
-        if (candidate) pingTab = candidate;
+    // Step 3: No queued messages and no paused chats waiting -> send "hi" in an existing open chat tab (never open a new tab).
+    const brokenSet = new Set(
+        continuingCycle && existing?.action === 'ping' && Array.isArray(existing.brokenTabIds)
+            ? existing.brokenTabIds
+            : []
+    );
+    if (continuingCycle && existing?.action === 'ping' && existing?.reloadedOnce && (existing?.tries || 0) >= 3 && Number.isInteger(existing.targetTabId)) {
+        brokenSet.add(existing.targetTabId);
     }
-    if (!pingTab && !stickyBroken && (Number.isInteger(pingTabId) || latestMon.pingTabUrl)) {
-        const candidate = await resolveLiveTab(p, pingTabId, latestMon.pingTabUrl);
-        if (candidate && !handledSet.has(candidate.id)) pingTab = candidate;
+
+    let pingTab = null;
+    if (continuingCycle && existing?.action === 'ping' && (Number.isInteger(existing.targetTabId) || existing.targetTabUrl)) {
+        const directTarget = Number.isInteger(existing.targetTabId) && !brokenSet.has(existing.targetTabId) ? existing.targetTabId : null;
+        const candidate = await resolveLiveTab(p, directTarget, existing.targetTabUrl, brokenSet);
+        if (candidate && !brokenSet.has(candidate.id)) pingTab = candidate;
+    }
+    if (!pingTab && (Number.isInteger(pingTabId) || latestMon.pingTabUrl)) {
+        const directPing = Number.isInteger(pingTabId) && !brokenSet.has(pingTabId) ? pingTabId : null;
+        const candidate = await resolveLiveTab(p, directPing, latestMon.pingTabUrl, brokenSet);
+        if (candidate && !brokenSet.has(candidate.id) && !handledSet.has(candidate.id)) pingTab = candidate;
     }
     if (!pingTab) {
-        const brokenId = stickyBroken ? existing.targetTabId : null;
+        const availableScans = scans.filter(({ tab }) => !brokenSet.has(tab.id));
         const healthyScan =
-            scans.find(({ tab, res }) => tab.id !== brokenId && !tab.discarded && res.code === 'NOT_RATE_LIMITED' && !res.composerDisabled) ||
-            scans.find(({ tab, res }) => tab.id !== brokenId && res.code === 'NOT_RATE_LIMITED' && !res.composerDisabled) ||
-            scans.find(({ tab, res }) => !tab.discarded && res.code === 'NOT_RATE_LIMITED' && !res.composerDisabled) ||
-            scans.find(({ res }) => res.code === 'NOT_RATE_LIMITED' && !res.composerDisabled) ||
-            scans.find(({ tab, res }) => !tab.discarded && res.code === 'NOT_RATE_LIMITED') ||
-            scans.find(({ res }) => res.code === 'NOT_RATE_LIMITED') ||
-            scans.find(({ tab, res }) => !tab.discarded && !['BUSY', 'ERROR', 'PERMISSION_REQUIRED', 'TIMEOUT'].includes(res.code));
+            availableScans.find(({ tab, res }) => !tab.discarded && res.code === 'NOT_RATE_LIMITED' && res.hasComposer !== false && !res.composerDisabled) ||
+            availableScans.find(({ tab, res }) => (tab.discarded || tab.frozen || res.code === 'DISCARDED') && isChatPlatformUrl(tab.url, p)) ||
+            availableScans.find(({ tab, res }) => !tab.discarded && res.code === 'NOT_RATE_LIMITED' && res.hasComposer !== false) ||
+            availableScans.find(({ tab, res }) => !tab.discarded && res.code === 'NOT_RATE_LIMITED') ||
+            availableScans.find(({ tab, res }) => !tab.discarded && !['BUSY', 'ERROR', 'PERMISSION_REQUIRED', 'TIMEOUT'].includes(res.code));
         if (healthyScan) pingTab = healthyScan.tab;
-        else if (tabs.length) {
-            pingTab =
-                tabs.find(t => t.id !== brokenId && !handledSet.has(t.id) && !t.discarded) ||
-                tabs.find(t => t.id !== brokenId && !t.discarded) ||
-                tabs.find(t => !t.discarded) ||
-                tabs[0];
+        else {
+            const availableTabs = tabs.filter(t => !brokenSet.has(t.id));
+            if (availableTabs.length) {
+                pingTab =
+                    availableTabs.find(t => !handledSet.has(t.id) && !t.discarded) ||
+                    availableTabs.find(t => !handledSet.has(t.id)) ||
+                    availableTabs[0];
+            }
         }
     }
     if (!pingTab) {
-        await logEvent(p, { code: 'BLOCKED', title: '5h Reset', detail: `No open ${meta.name} tab found to send "${pingMessage}". Keep an existing ${meta.name} tab open.` });
-        await completeCycle('blocked', `No open ${meta.name} tab for ping`);
+        const nonChatTabs = (await platformTabs(p, { includeNonChat: true })).filter(t => isNonChatPlatformUrl(t.url, p));
+        const skippedUrls = nonChatTabs.slice(0, 2).map(t => {
+            try { const u = new URL(t.url); return `${u.hostname}${u.pathname}`; } catch { return t.url; }
+        }).filter(Boolean);
+        const skippedHint = skippedUrls.length
+            ? ` (skipped non-chat page${nonChatTabs.length > 1 ? 's' : ''}: ${skippedUrls.join(', ')})`
+            : '';
+        await logEvent(p, {
+            code: 'BLOCKED',
+            title: '5h Reset',
+            detail: `No open ${meta.name} chat tab found to send "${pingMessage}"${skippedHint}. Keep an existing ${meta.name} chat tab open.`
+        });
+        await completeCycle('blocked', `No open ${meta.name} chat tab for ping`);
         return { action: 'ping', status: 'blocked', code: 'NO_OPEN_TAB' };
     }
 
@@ -1238,7 +1270,8 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
             targetTabUrl: pingTab.url || null,
             expectedMessage: pingMessage,
             beforeUserMessages: pingRes.beforeUserMessages,
-            repeatedSameMessage: pingRes.repeatedSameMessage
+            repeatedSameMessage: pingRes.repeatedSameMessage,
+            brokenTabIds: [...brokenSet]
         });
         await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, debug: pingRes.debug, code: 'WAITING', detail: `Clicked Send for "${pingMessage}"; verifying delivery in 30s.` });
         return { action: 'ping', status: 'verifying', tabId: pingTab.id };
@@ -1249,17 +1282,43 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
     }
     const retryable = ['NO_COMPOSER', 'DISABLED', 'SEND_NOT_FOUND', 'WRITE_FAILED', 'WRITE_MISMATCH', 'MODAL', 'BUSY', 'ERROR', 'RATE_LIMITED'];
     const tries = (existing?.action === 'ping' ? (existing.tries || 0) : 0) + 1;
-    if (retryable.includes(pingRes.code) && tries < MAX_RETRIES) {
-        let reloadedOnce = existing?.action === 'ping' && !!existing?.reloadedOnce;
-        if (['NO_COMPOSER', 'DISABLED', 'RATE_LIMITED'].includes(pingRes.code) && tries === 2 && !reloadedOnce && typeof chrome.tabs.reload === 'function') {
+    let reloadedOnce = existing?.action === 'ping' && !!existing?.reloadedOnce;
+    const nextBrokenSet = new Set(brokenSet);
+    const exhaustedOnThisTab = pingRes.code === 'NO_COMPOSER' && reloadedOnce;
+    if (exhaustedOnThisTab) nextBrokenSet.add(pingTab.id);
+    const hasAlternativeTab = tabs.some(t => t.id !== pingTab.id && !nextBrokenSet.has(t.id));
+
+    if (retryable.includes(pingRes.code) && tries < MAX_RETRIES && (!exhaustedOnThisTab || hasAlternativeTab)) {
+        if (!exhaustedOnThisTab && ['NO_COMPOSER', 'DISABLED', 'RATE_LIMITED'].includes(pingRes.code) && tries === 2 && !reloadedOnce && typeof chrome.tabs.reload === 'function') {
             try {
                 await chrome.tabs.reload(pingTab.id);
                 reloadedOnce = true;
                 await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, code: 'RELOADED', detail: `Reloaded ping tab once after ${pingRes.code} to recover composer.` });
             } catch { /* continue retry */ }
         }
-        await scheduleRetry('retrying', 'ping', pingTab.id, tries, `${pingRes.code}: retrying "${pingMessage}" in 30s`, { reloadedOnce, targetTabUrl: pingTab.url || null });
-        await logEvent(p, { tabId: pingTab.id, title: pingTab.title || `${meta.name} Ping`, url: pingTab.url, debug: pingRes.debug, code: 'WAITING', detail: `Ping tab not ready (${pingRes.code}, try ${tries}/${MAX_RETRIES}); retrying in 30s.` });
+        const switchingTab = exhaustedOnThisTab && hasAlternativeTab;
+        await scheduleRetry(
+            'retrying',
+            'ping',
+            switchingTab ? null : pingTab.id,
+            tries,
+            switchingTab ? `Switching to another ${meta.name} tab (${pingRes.code}); retrying in 30s` : `${pingRes.code}: retrying "${pingMessage}" in 30s`,
+            {
+                reloadedOnce: switchingTab ? false : reloadedOnce,
+                targetTabUrl: switchingTab ? null : (pingTab.url || null),
+                brokenTabIds: [...nextBrokenSet]
+            }
+        );
+        await logEvent(p, {
+            tabId: pingTab.id,
+            title: pingTab.title || `${meta.name} Ping`,
+            url: pingTab.url,
+            debug: pingRes.debug,
+            code: 'WAITING',
+            detail: switchingTab
+                ? `Ping tab still had no chat box after reload; switching to another open ${meta.name} tab in 30s.`
+                : `Ping tab not ready (${pingRes.code}, try ${tries}/${MAX_RETRIES}); retrying in 30s.`
+        });
         return { action: 'ping', status: 'retrying', tabId: pingTab.id, code: pingRes.code };
     }
     console.warn(`[AI 5h Window:${p}] Ping failed on tab ${pingTab.id} (${pingTab.url}):`, pingRes.code, pingRes.detail, pingRes.debug || '');

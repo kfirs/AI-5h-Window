@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import {
     PLATFORMS, PLATFORM_IDS, DEFAULT_SETTINGS, MINUTE_MS,
     normalizePlatform, detectPlatformFromUrl, isPlatformUrl,
+    isNonChatPlatformUrl, isChatPlatformUrl,
     alarmNameForPlatform, platformFromAlarmName,
     normalizeSettings, isWindowResetDue, parseRateLimitResetAt,
     applySettings, tabInjectionArgs
 } from '../core.js';
 
-test('supports ChatGPT, Claude (including Claude Code web), and Gemini URLs accurately', () => {
+test('supports ChatGPT, Claude (including Claude Code web), and Gemini URLs accurately and excludes non-chat pages', () => {
     assert.deepEqual(PLATFORM_IDS, ['chatgpt', 'claude', 'gemini']);
     assert.equal(detectPlatformFromUrl('https://chatgpt.com/c/123'), 'chatgpt');
     assert.equal(detectPlatformFromUrl('https://chat.openai.com/'), 'chatgpt');
@@ -26,6 +27,25 @@ test('supports ChatGPT, Claude (including Claude Code web), and Gemini URLs accu
     assert.equal(isPlatformUrl('https://antigravity.google.com/remote/abc', 'gemini'), true);
     assert.equal(normalizePlatform('CLAUDE'), 'claude');
     assert.equal(normalizePlatform('unknown'), 'chatgpt');
+
+    // Non-chat directory/settings/plugins pages must NOT be treated as chat targets
+    assert.equal(isNonChatPlatformUrl('https://chatgpt.com/plugins'), true);
+    assert.equal(isNonChatPlatformUrl('https://chatgpt.com/gpts'), true);
+    assert.equal(isNonChatPlatformUrl('https://chatgpt.com/settings'), true);
+    assert.equal(isNonChatPlatformUrl('https://claude.ai/settings/billing'), true);
+    assert.equal(isNonChatPlatformUrl('https://claude.ai/projects'), true);
+    assert.equal(isNonChatPlatformUrl('https://claude.ai/recents'), true);
+    assert.equal(isNonChatPlatformUrl('https://gemini.google.com/extensions'), true);
+    assert.equal(isNonChatPlatformUrl('https://gemini.google.com/apps'), true);
+    assert.equal(isNonChatPlatformUrl('https://gemini.google.com/gems/view'), true);
+
+    assert.equal(isChatPlatformUrl('https://chatgpt.com/plugins', 'chatgpt'), false);
+    assert.equal(isChatPlatformUrl('https://chatgpt.com/', 'chatgpt'), true);
+    assert.equal(isChatPlatformUrl('https://chatgpt.com/c/123', 'chatgpt'), true);
+    assert.equal(isChatPlatformUrl('https://chatgpt.com/g/g-123-helper', 'chatgpt'), true);
+    assert.equal(isChatPlatformUrl('https://claude.ai/project/p-123', 'claude'), true);
+    assert.equal(isChatPlatformUrl('https://gemini.google.com/app/abc', 'gemini'), true);
+    assert.equal(isChatPlatformUrl('https://gemini.google.com/gem/my-gem', 'gemini'), true);
 });
 
 test('alarm names round-trip per platform cleanly', () => {

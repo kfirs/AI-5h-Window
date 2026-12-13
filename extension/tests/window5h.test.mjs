@@ -48,7 +48,11 @@ function mockChrome(initialTabs) {
                 histories.push({ type: 'create', tabId: tab.id, windowId: resolvedWin, url });
                 return structuredClone(tab);
             },
-            reload: async id => { histories.push({ type: 'reload', tabId: id }); }
+            reload: async id => {
+                const tab = tabsById(id);
+                if (tab) tab.discarded = false;
+                histories.push({ type: 'reload', tabId: id });
+            }
         },
         scripting: {
             executeScript: async ({ target, args }) => {
@@ -395,4 +399,43 @@ test('"+ New chat" queued message preserves createdTabId across NO_COMPOSER retr
     // Only ONE new tab was created across retry + verify, and queue drained cleanly!
     assert.equal(stub.histories.filter(h => h.type === 'create').length, 1);
     assert.equal((await call({ type: 'GET_STATUS', platform: 'claude', windowId: 101 })).messageQueue.length, 0);
+}));
+
+test('Skips chatgpt.com/plugins (even if previously pinned) and wakes a sleeping/discarded chat tab, or fast-fails with clear message if only /plugins is open', () => withClock(async clock => {
+    const stub = mockChrome({
+        101: [
+            { id: 90, windowId: 101, title: 'Former Chat Tab', url: 'https://chatgpt.com/c/old', status: 'complete' },
+            { id: 91, windowId: 101, title: 'Sleeping Chat Tab', url: 'https://chatgpt.com/c/sleeping', status: 'complete', discarded: true }
+        ]
+    });
+    await import('../background.js?v3-plugins-skip');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    // User pins Tab 90 while it is a chat, then later navigates Tab 90 to chatgpt.com/plugins!
+    await call({ type: 'SET_PING_TAB', platform: 'chatgpt', tabId: 90 });
+    stub.tabSets[101][0] = { id: 90, windowId: 101, title: 'Plugins | ChatGPT', url: 'https://chatgpt.com/plugins', status: 'complete' };
+
+    // GET_STATUS hides chatgpt.com/plugins from Open Tabs and clears stale pingTabId display
+    const st = await call({ type: 'GET_STATUS', platform: 'chatgpt', windowId: 101 });
+    assert.deepEqual(st.tabs.map(t => t.id), [91]);
+    assert.equal(st.monitor.pingTabId, null);
+
+    // At 5h reset: completely skips chatgpt.com/plugins (0 touches on tab 90), wakes discarded tab 91, and sends "hi"!
+    await call({ type: 'START', platform: 'chatgpt', settings: { windowMinutes: 300 } });
+    clock.setMinutes(300);
+    await stub.alarm('chatgpt');
+
+    assert.equal(stub.histories.filter(h => h.tabId === 90).length, 0);
+    assert.ok(stub.histories.some(h => h.type === 'reload' && h.tabId === 91));
+    assert.deepEqual(stub.histories.filter(h => h.type === 'ping').map(x => [x.tabId, x.message]), [[91, 'hi']]);
+
+    // If ONLY chatgpt.com/plugins is open (tab 91 closed), fails immediately on Try 1 with clear "skipped non-chat page" log (no 10-try retry loop!)
+    stub.tabSets[101] = [
+        { id: 90, windowId: 101, title: 'Plugins | ChatGPT', url: 'https://chatgpt.com/plugins', status: 'complete' }
+    ];
+    const onlyPlugins = await call({ type: 'RUN_NOW', platform: 'chatgpt' });
+    assert.equal(onlyPlugins.status, 'blocked');
+    assert.equal(onlyPlugins.code, 'NO_OPEN_TAB');
+    const logs = await call({ type: 'GET_LOGS', platform: 'chatgpt', limit: 5 });
+    assert.match(logs[0].detail, /skipped non-chat page: chatgpt\.com\/plugins/);
 }));
