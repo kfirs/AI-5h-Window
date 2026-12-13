@@ -435,3 +435,97 @@ test('Matches multi-attribute Stop/Send buttons, multi-paragraph verify bubbles,
     const busyMultiAttr = await runInjected(iconRoot, 'hi', 'ping', 'gemini', 'https://antigravity.google.com/remote/abc');
     assert.equal(busyMultiAttr.code, 'BUSY');
 });
+
+test('Async Lexical editor (Antigravity) inserts exactly once without duplicating text and reports debug on un-clearable drafts', async () => {
+    const root = new FakeEl('body');
+    const main = root.append(new FakeEl('main'));
+    const wrap = main.append(new FakeEl('div', { class: 'chat-composer' }));
+    const editor = wrap.append(new FakeEl('div', { 'data-lexical-editor': 'true', contenteditable: 'true', role: 'textbox' }));
+    const sendBtn = wrap.append(new FakeEl('button', { 'aria-label': 'Send message' }));
+
+    let submitted = '';
+    let insertCount = 0;
+    let canDelete = true;
+    // Simulate Lexical: updates DOM asynchronously in a microtask and APPENDS if multiple write strategies fire!
+    const appendAsync = text => {
+        insertCount++;
+        Promise.resolve().then(() => {
+            editor.textContent = (editor.textContent || '') + text;
+            editor.innerText = editor.textContent;
+        });
+    };
+    editor.addEventListener('beforeinput', ev => {
+        if (ev.inputType === 'deleteContentBackward' && canDelete) {
+            Promise.resolve().then(() => { editor.textContent = ''; editor.innerText = ''; });
+        } else if (ev.inputType === 'insertText' && ev.data) {
+            appendAsync(ev.data);
+        }
+    });
+    editor.addEventListener('paste', ev => {
+        const text = ev.clipboardData?.getData('text/plain') || '';
+        if (text) appendAsync(text);
+    });
+    sendBtn.addEventListener('click', () => {
+        submitted = editor.textContent;
+        editor.textContent = '';
+        editor.innerText = '';
+    });
+
+    const doc = {
+        querySelectorAll: s => root.querySelectorAll(s),
+        querySelector: s => root.querySelector(s),
+        createRange: () => ({ selectNodeContents() {} }),
+        dispatchEvent: () => {},
+        execCommand: (cmd, _ui, text) => {
+            if (cmd === 'delete') {
+                if (canDelete) Promise.resolve().then(() => { editor.textContent = ''; editor.innerText = ''; });
+                return canDelete;
+            }
+            if (cmd === 'insertText') {
+                appendAsync(text);
+                return true;
+            }
+            return false;
+        }
+    };
+    class FakeDT {
+        constructor() { this._map = {}; }
+        setData(k, v) { this._map[k] = v; }
+        getData(k) { return this._map[k] || ''; }
+    }
+    const ctx = vm.createContext({
+        document: doc,
+        window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+        location: { href: 'https://antigravity.google.com/remote/97c55ca1', hostname: 'antigravity.google.com', pathname: '/remote/97c55ca1' },
+        getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+        HTMLTextAreaElement: class {},
+        HTMLInputElement: class {},
+        InputEvent: class { constructor(t, init = {}) { this.type = t; this.inputType = init.inputType; this.data = init.data; } },
+        ClipboardEvent: class { constructor(t, init = {}) { this.type = t; this.clipboardData = init.clipboardData; } },
+        DataTransfer: FakeDT,
+        Event: class { constructor(t) { this.type = t; } },
+        setTimeout: fn => Promise.resolve().then(fn),
+        Date, innerWidth: 1200, innerHeight: 800
+    });
+    const fn = vm.runInContext(`(${actSource})`, ctx);
+
+    // 1. Pre-populate leftover draft text -> must clear it cleanly, then insert EXACTLY ONCE (never 2x/3x!)
+    editor.textContent = 'stale leftover draft';
+    editor.innerText = 'stale leftover draft';
+    const msg = 'proceed and fix codex code review comments in pr 75';
+    const res = await fn(msg, 'proceed', 'gemini');
+    assert.equal(res.code, 'SENT');
+    assert.equal(insertCount, 1);
+    assert.equal(submitted, msg);
+
+    // 2. If editor refuses to clear existing user draft -> MUST return WRITE_FAILED with debug & NEVER append a duplicate!
+    canDelete = false;
+    insertCount = 0;
+    editor.textContent = 'user is typing something else';
+    editor.innerText = 'user is typing something else';
+    const blocked = await fn(msg, 'proceed', 'gemini');
+    assert.equal(blocked.code, 'WRITE_FAILED');
+    assert.equal(insertCount, 0);
+    assert.equal(editor.textContent, 'user is typing something else');
+    assert.match(blocked.debug, /draft="user is typing something else"/);
+});

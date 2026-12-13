@@ -531,3 +531,29 @@ test('Ad-hoc queued messages ("any_chat" & specific tabs) replace "hi", cascade 
     await stub.alarm('chatgpt');
     assert.equal(stub.histories.filter(h => h.message === 'hi').length, 0);
 }));
+
+test('Specific-tab queued message does NOT inject into a different conversation if the user navigates that SPA tab elsewhere', () => withClock(async clock => {
+    const stub = mockChrome({
+        101: [
+            { id: 120, windowId: 101, title: 'bagrutus cursor - Antigravity', url: 'https://antigravity.google.com/remote/97c55ca1-repoA', status: 'complete' }
+        ]
+    });
+    await import('../background.js?v3-spa-nav-guard');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    await call({ type: 'START', platform: 'gemini', settings: { windowMinutes: 300 } });
+    await call({ type: 'ADD_QUEUED_MESSAGE', platform: 'gemini', windowId: 101, targetTabId: 120, text: 'fix PR 75 in mathBagrut' });
+
+    // Before reset, user switches that same Chrome tab (id 120) to a DIFFERENT conversation (AI-5h-Window)!
+    stub.tabSets[101] = [
+        { id: 120, windowId: 101, title: 'AI 5h window - Antigravity', url: 'https://antigravity.google.com/remote/8445b243-repoB', status: 'complete' }
+    ];
+
+    clock.setMinutes(300);
+    await stub.alarm('gemini');
+
+    // Must NOT have sent the mathBagrut queued message into the AI-5h-Window conversation!
+    assert.equal(stub.histories.filter(h => h.message === 'fix PR 75 in mathBagrut').length, 0);
+    const logs = await call({ type: 'GET_LOGS', platform: 'gemini', limit: 10 });
+    assert.ok(logs.some(l => l.code === 'QUEUED_SKIPPED' && /navigated away/i.test(l.detail)));
+}));

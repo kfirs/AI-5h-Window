@@ -258,7 +258,8 @@ function reconcileRateLimitedTabs(rawMap, liveTabs, platformId) {
     const unmatched = [];
     for (const entry of entries) {
         const direct = liveById.get(entry.tabId);
-        if (direct) {
+        const sameConv = direct && (!isConversationUrl(entry.url, p) || normalizeTabUrlKey(direct.url) === normalizeTabUrlKey(entry.url));
+        if (sameConv) {
             usedIds.add(direct.id);
             next[String(direct.id)] = {
                 ...entry,
@@ -288,13 +289,16 @@ function reconcileRateLimitedTabs(rawMap, liveTabs, platformId) {
     return next;
 }
 
-async function resolveLiveTab(platformId, tabId, fallbackUrl = null, excludedIds = null) {
+async function resolveLiveTab(platformId, tabId, fallbackUrl = null, excludedIds = null, { matchConversationUrl = false } = {}) {
     const p = normalizePlatform(platformId);
+    const wantedKey = isChatPlatformUrl(fallbackUrl, p) ? normalizeTabUrlKey(fallbackUrl) : '';
+    const mustMatchUrl = matchConversationUrl && !!wantedKey && isConversationUrl(fallbackUrl, p);
     if (Number.isInteger(tabId)) {
         const direct = await chrome.tabs.get(tabId).catch(() => null);
-        if (direct && isChatPlatformUrl(direct.url, p)) return direct;
+        if (direct && isChatPlatformUrl(direct.url, p)) {
+            if (!mustMatchUrl || normalizeTabUrlKey(direct.url) === wantedKey) return direct;
+        }
     }
-    const wantedKey = isChatPlatformUrl(fallbackUrl, p) ? normalizeTabUrlKey(fallbackUrl) : '';
     if (wantedKey) {
         const tabs = await platformTabs(p);
         const byUrl = tabs.find(t => (!excludedIds || !excludedIds.has(t.id)) && normalizeTabUrlKey(t.url) === wantedKey);
@@ -750,10 +754,10 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
         const itemMode = queueItemMode(item);
         if (item.status === 'verifying') {
             const targetId = item.createdTabId || item.targetTabId;
-            const tab = await resolveLiveTab(p, targetId, item.targetUrl, claimedTabIds);
+            const tab = await resolveLiveTab(p, targetId, item.targetUrl, claimedTabIds, { matchConversationUrl: true });
             if (!tab) {
                 removedIds.add(item.id);
-                await logEvent(p, { tabId: targetId, title: item.targetTitle, url: item.targetUrl, code: 'QUEUED_SKIPPED', detail: `Target tab closed while verifying queued message: "${preview(item.text)}"` });
+                await logEvent(p, { tabId: targetId, title: item.targetTitle, url: item.targetUrl, code: 'QUEUED_SKIPPED', detail: `Target tab closed or navigated away while verifying queued message: "${preview(item.text)}"` });
                 continue;
             }
             claimedTabIds.add(tab.id);
@@ -924,10 +928,10 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
 
         let tab = null;
         if (itemMode === 'tab') {
-            tab = await resolveLiveTab(p, item.targetTabId, item.targetUrl, claimedTabIds);
+            tab = await resolveLiveTab(p, item.targetTabId, item.targetUrl, claimedTabIds, { matchConversationUrl: true });
             if (!tab) {
                 removedIds.add(item.id);
-                await logEvent(p, { tabId: item.targetTabId, title: item.targetTitle, url: item.targetUrl, code: 'QUEUED_SKIPPED', detail: `Target tab was closed; skipped queued message: "${preview(item.text)}"` });
+                await logEvent(p, { tabId: item.targetTabId, title: item.targetTitle, url: item.targetUrl, code: 'QUEUED_SKIPPED', detail: `Target chat was closed or navigated away; skipped queued message to avoid sending to wrong chat: "${preview(item.text)}"` });
                 continue;
             }
             claimedTabIds.add(tab.id);
@@ -1191,7 +1195,7 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
 
     // Never double-click Send if a previous click was unconfirmed — verify delivery instead.
     if (existing?.status === 'verifying' && (Number.isInteger(existing.targetTabId) || existing.targetTabUrl)) {
-        const tab = await resolveLiveTab(p, existing.targetTabId, existing.targetTabUrl);
+        const tab = await resolveLiveTab(p, existing.targetTabId, existing.targetTabUrl, null, { matchConversationUrl: true });
         if (!tab) {
             if (Number.isInteger(existing.targetTabId)) verifyFailedSet.add(existing.targetTabId);
             const remainingTabs = existing.action === 'ping'
@@ -1610,7 +1614,7 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             if (rect && rect.width === 0 && rect.height === 0) return false;
             return true;
         };
-        const norm = text => String(text || '').replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').replace(/\u200b/g, '').trim();
+        const norm = text => String(text || '').replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
         const sameText = (a, b) => norm(a).replace(/\n{2,}/g, '\n') === norm(b).replace(/\n{2,}/g, '\n');
         const label = el => norm(`${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('title') || ''} ${el.innerText || el.textContent || ''}`).replace(/\s+/g, ' ');
         const buttonLabels = el => [
@@ -2098,9 +2102,9 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
         }
 
         const read = () => ('value' in input ? String(input.value) : String(input.innerText || input.textContent || ''));
-        const dispatchInputEvent = (el, type) => {
+        const dispatchInputEvent = (el, type, data = message, inputType = 'insertText') => {
             try {
-                el.dispatchEvent(new InputEvent(type, { bubbles: true, cancelable: type === 'beforeinput', composed: true, inputType: 'insertText', data: message }));
+                el.dispatchEvent(new InputEvent(type, { bubbles: true, cancelable: type === 'beforeinput', composed: true, inputType, data }));
             } catch {
                 el.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
             }
@@ -2111,45 +2115,110 @@ function actOnPlatformTab(message, mode = 'rate_limit_check', platform = 'chatgp
             const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
             if (setter) setter.call(input, message);
             else if ('value' in input) input.value = message;
-            else return reply('WRITE_FAILED', 'Unable to write to input element');
+            else return reply('WRITE_FAILED', 'Unable to write to input element', { debug: buildDebugInfo('WRITE_FAILED', { draftPreview: read() }) });
             dispatchInputEvent(input, 'input');
             input.dispatchEvent(new Event('change', { bubbles: true }));
         } else {
-            const selectAll = () => {
-                const range = document.createRange(); range.selectNodeContents(input);
-                const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
-            };
-            selectAll();
-            let inserted = false;
-            try { inserted = !!document.execCommand?.('insertText', false, message); } catch { inserted = false; }
-            if (!inserted || !sameText(read(), message)) {
-                try { selectAll(); dispatchInputEvent(input, 'beforeinput'); } catch { /* ignore */ }
-                inserted = sameText(read(), message);
-            }
-            if (!inserted) {
+            const isLexical = input.getAttribute?.('data-lexical-editor') === 'true' || hasAncestorMatching(input, '[data-lexical-editor="true"]');
+            const selectAllAndSync = async () => {
+                input.focus();
                 try {
-                    if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
-                        selectAll();
-                        const dt = new DataTransfer();
-                        dt.setData('text/plain', message);
-                        input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt }));
-                        inserted = sameText(read(), message);
-                    }
+                    const range = document.createRange();
+                    range.selectNodeContents(input);
+                    const selection = window.getSelection();
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    document.dispatchEvent?.(new Event('selectionchange'));
                 } catch { /* ignore */ }
+                await sleep(50);
+            };
+            const waitUntilEmpty = async (polls = 4) => {
+                for (let s = 0; s < polls; s++) {
+                    if (!norm(read())) return true;
+                    await sleep(40);
+                }
+                return !norm(read());
+            };
+            const waitForWriteOutcome = async (baseline, polls = 6) => {
+                for (let s = 0; s < polls; s++) {
+                    if (sameText(read(), message)) return 'match';
+                    if (norm(read()) !== baseline) {
+                        // Editor accepted input asynchronously; let one more tick settle, then stop trying extra strategies.
+                        await sleep(60);
+                        return sameText(read(), message) ? 'match' : 'changed';
+                    }
+                    await sleep(40);
+                }
+                return sameText(read(), message) ? 'match' : (norm(read()) !== baseline ? 'changed' : 'unchanged');
+            };
+
+            let inserted = sameText(read(), message);
+            if (!inserted && norm(read())) {
+                // Clear any leftover text cleanly before inserting so Lexical / ProseMirror never appends duplicates.
+                await selectAllAndSync();
+                try { document.execCommand?.('delete', false); } catch { /* ignore */ }
+                let cleared = await waitUntilEmpty(4);
+                if (!cleared) {
+                    await selectAllAndSync();
+                    try { dispatchInputEvent(input, 'beforeinput', null, 'deleteContentBackward'); } catch { /* ignore */ }
+                    cleared = await waitUntilEmpty(4);
+                }
+                if (!cleared && !isLexical) {
+                    try {
+                        input.textContent = '';
+                        dispatchInputEvent(input, 'input', '', 'deleteContentBackward');
+                    } catch { /* ignore */ }
+                    cleared = await waitUntilEmpty(3);
+                }
+                if (!cleared) {
+                    return reply('WRITE_FAILED', 'Could not clear existing text in editor before writing', {
+                        debug: buildDebugInfo('WRITE_FAILED', { draftPreview: read() })
+                    });
+                }
+            }
+
+            if (!inserted) {
+                const baseline = norm(read());
+                await selectAllAndSync();
+                try { document.execCommand?.('insertText', false, message); } catch { /* ignore */ }
+                let outcome = await waitForWriteOutcome(baseline, 6);
+                if (outcome === 'unchanged') {
+                    try {
+                        if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
+                            await selectAllAndSync();
+                            const dt = new DataTransfer();
+                            dt.setData('text/plain', message);
+                            input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt }));
+                            outcome = await waitForWriteOutcome(baseline, 6);
+                        }
+                    } catch { /* ignore */ }
+                }
+                if (outcome === 'unchanged') {
+                    try {
+                        await selectAllAndSync();
+                        dispatchInputEvent(input, 'beforeinput', message, 'insertText');
+                        outcome = await waitForWriteOutcome(baseline, 6);
+                    } catch { /* ignore */ }
+                }
+                if (outcome === 'unchanged' && !isLexical) {
+                    if (input.classList?.contains('ql-editor')) {
+                        input.classList.remove('ql-blank');
+                        const pEl = document.createElement?.('p');
+                        if (pEl) { pEl.textContent = message; input.replaceChildren(pEl); }
+                        else input.textContent = message;
+                    } else {
+                        input.textContent = message;
+                    }
+                    dispatchInputEvent(input, 'input', message, 'insertText');
+                    outcome = await waitForWriteOutcome(baseline, 4);
+                }
+                inserted = outcome === 'match';
             }
             if (!inserted) {
-                if (input.classList?.contains('ql-editor')) {
-                    input.classList.remove('ql-blank');
-                    const pEl = document.createElement?.('p');
-                    if (pEl) { pEl.textContent = message; input.replaceChildren(pEl); }
-                    else input.textContent = message;
-                } else {
-                    input.textContent = message;
-                }
-                dispatchInputEvent(input, 'input');
-                inserted = sameText(read(), message);
+                return reply('WRITE_FAILED', 'Editor rejected inserted text', {
+                    debug: buildDebugInfo('WRITE_FAILED', { draftPreview: read() })
+                });
             }
-            if (!inserted) return reply('WRITE_FAILED', 'Editor rejected inserted text');
         }
         if (!sameText(read(), message)) return reply('WRITE_MISMATCH', 'Text in editor did not match target message', { debug: buildDebugInfo('WRITE_MISMATCH', { draftPreview: read() }) });
         await sleep(500);
