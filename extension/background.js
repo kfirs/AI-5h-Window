@@ -354,22 +354,34 @@ async function setNextReset(platformId, { dueAt = null, remainingMinutes = null 
     return { nextResetAt: targetAt, running: true };
 }
 
-async function addQueuedMessage(platformId, windowId, { text, targetTabId = null, targetWindowId = null } = {}) {
+function queueItemMode(item) {
+    if (item?.targetMode === 'any_chat' || item?.targetMode === 'new_chat' || item?.targetMode === 'tab') {
+        return item.targetMode;
+    }
+    return item?.targetTabId !== null && item?.targetTabId !== undefined ? 'tab' : 'new_chat';
+}
+
+async function addQueuedMessage(platformId, windowId, { text, targetTabId = null, targetMode = null, targetWindowId = null } = {}) {
     const p = normalizePlatform(platformId);
     const meta = getPlatform(p);
     const cleaned = String(text || '').trim();
     if (!cleaned) throw new Error('Please enter a message to queue.');
     if (cleaned.length > 20000) throw new Error('Message is too long (max 20,000 characters).');
     let resolvedTabId = null;
+    let resolvedMode = 'new_chat';
     let resolvedWindowId = Number.isInteger(Number(targetWindowId)) ? Number(targetWindowId) : (Number.isInteger(windowId) ? windowId : null);
     let targetTitle = 'New chat';
     let targetUrl = null;
-    if (targetTabId !== null && targetTabId !== undefined && targetTabId !== '' && targetTabId !== 'new_chat') {
+    if (targetMode === 'any_chat' || targetTabId === 'any_chat') {
+        resolvedMode = 'any_chat';
+        targetTitle = 'Any open chat';
+    } else if (targetTabId !== null && targetTabId !== undefined && targetTabId !== '' && targetTabId !== 'new_chat') {
         const id = Number(targetTabId);
         if (!Number.isInteger(id)) throw new Error('Invalid target tab.');
         const tab = await chrome.tabs.get(id);
         if (!isPlatformUrl(tab.url, p)) throw new Error(`Target tab must be a ${meta.name} tab.`);
         if (isNonChatPlatformUrl(tab.url, p)) throw new Error(`Target ${meta.name} page is not a chat page.`);
+        resolvedMode = 'tab';
         resolvedTabId = tab.id;
         resolvedWindowId = tab.windowId;
         targetTitle = tab.title || meta.name;
@@ -379,6 +391,7 @@ async function addQueuedMessage(platformId, windowId, { text, targetTabId = null
         id: crypto.randomUUID(),
         platform: p,
         text: cleaned,
+        targetMode: resolvedMode,
         targetTabId: resolvedTabId,
         targetWindowId: resolvedWindowId,
         targetTitle,
@@ -693,13 +706,14 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
     const settings = normalizeSettings(monitor.settings || state.platformSettings[p]);
     const lastSentMap = { ...(monitor.queueTabLastSentAt || {}) };
 
-    // Pick at most ONE head item per target tab / conversation URL (and one for 'new_chat') so messages
-    // to the SAME tab are always sent strictly one-by-one, while different tabs/windows proceed independently.
+    // Pick at most ONE head item per target tab / conversation URL (and one each for 'any_chat' and 'new_chat')
+    // so messages to the SAME target are always sent strictly one-by-one, while different targets proceed independently.
     const heads = [];
     const seenTargets = new Set();
     for (const item of queue) {
-        const tabKey = item.targetTabId !== null ? `tab:${item.targetTabId}` : 'new_chat';
-        const urlKey = item.targetTabId !== null && isConversationUrl(item.targetUrl, p)
+        const itemMode = queueItemMode(item);
+        const tabKey = itemMode === 'tab' ? `tab:${item.targetTabId}` : itemMode;
+        const urlKey = itemMode === 'tab' && isConversationUrl(item.targetUrl, p)
             ? `url:${normalizeTabUrlKey(item.targetUrl)}`
             : null;
         if (seenTargets.has(tabKey) || (urlKey && seenTargets.has(urlKey))) continue;
@@ -708,8 +722,8 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
         heads.push(item);
     }
 
-    // Pre-claim live tab IDs already directly targeted by other head items so URL fallback
-    // never merges two separate queued tabs into the same single tab after a partial tab close.
+    // Pre-claim live tab IDs already directly targeted by other head items so URL fallback or 'any_chat'
+    // never collides with a tab that has its own dedicated queued message in this pass.
     const livePlatformTabs = await platformTabs(p);
     const liveTabIds = new Set(livePlatformTabs.map(t => t.id));
     const claimedTabIds = new Set();
@@ -733,6 +747,7 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
     const preview = text => (text.length > 55 ? `${text.slice(0, 55)}…` : text);
 
     for (let item of heads) {
+        const itemMode = queueItemMode(item);
         if (item.status === 'verifying') {
             const targetId = item.createdTabId || item.targetTabId;
             const tab = await resolveLiveTab(p, targetId, item.targetUrl, claimedTabIds);
@@ -759,8 +774,8 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
                 } else {
                     updatedItems.set(item.id, {
                         ...item,
-                        targetTabId: item.targetTabId !== null ? tab.id : null,
-                        createdTabId: item.targetTabId === null ? tab.id : item.createdTabId,
+                        targetTabId: itemMode === 'tab' ? tab.id : null,
+                        createdTabId: itemMode !== 'tab' ? tab.id : item.createdTabId,
                         targetUrl: tab.url || item.targetUrl,
                         verifyTries
                     });
@@ -770,8 +785,145 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
             continue;
         }
 
+        if (itemMode === 'any_chat') {
+            const now = Date.now();
+            const isUnlocking = isResetTrigger || !!item.awaitingUnlock;
+            const candidates = [];
+            const seenCand = new Set();
+            const addCand = t => {
+                if (!t || seenCand.has(t.id) || handledTabIds.has(t.id) || claimedTabIds.has(t.id)) return;
+                seenCand.add(t.id);
+                candidates.push(t);
+            };
+            const preferredPing = await resolveLiveTab(p, monitor.pingTabId, monitor.pingTabUrl);
+            if (preferredPing) addCand(preferredPing);
+            for (const t of livePlatformTabs) if (!t.discarded) addCand(t);
+            for (const t of livePlatformTabs) addCand(t);
+
+            if (!candidates.length) {
+                if (livePlatformTabs.length > 0 && (claimedTabIds.size > 0 || handledTabIds.size > 0)) {
+                    // Other open tab(s) are busy handling their own queued message in this pass; retry on next tick.
+                    waitingBusy = true;
+                    continue;
+                }
+                const tries = (item.tries || 0) + 1;
+                if (tries < MAX_RETRIES) {
+                    updatedItems.set(item.id, { ...item, tries, awaitingUnlock: isUnlocking });
+                    needsResetRetry = true;
+                    await logEvent(p, { title: 'Any open chat', code: 'WAITING', detail: `No open ${getPlatform(p).name} chat tab for queued message (try ${tries}/${MAX_RETRIES}); retrying in 30s.` });
+                } else {
+                    removedIds.add(item.id);
+                    await logEvent(p, { title: 'Any open chat', code: 'QUEUED_BLOCKED', detail: `No open ${getPlatform(p).name} chat tab found after ${tries} tries for queued message: "${preview(item.text)}"` });
+                }
+                continue;
+            }
+
+            let anySent = false;
+            let anyVerifying = false;
+            let anyHitLimit = false;
+            let cooldownSkipped = 0;
+            const anyFailed = [];
+            for (const cand of candidates) {
+                if (!isUnlocking && now - (Number(lastSentMap[String(cand.id)]) || 0) < QUEUE_TAB_COOLDOWN_MS) {
+                    cooldownSkipped++;
+                    continue;
+                }
+                const res = await performTab(cand, item.text, isUnlocking ? 'proceed' : 'queued', p);
+                if (res.code === 'SENT') {
+                    removedIds.add(item.id);
+                    sentCount++;
+                    handledTabIds.add(cand.id);
+                    claimedTabIds.add(cand.id);
+                    lastSentMap[String(cand.id)] = Date.now();
+                    clearedRlTabs.push(cand.id);
+                    const fbHint = anyFailed.length ? ` (after trying ${anyFailed.length} other tab${anyFailed.length === 1 ? '' : 's'})` : '';
+                    await logEvent(p, { tabId: cand.id, title: cand.title || 'Any open chat', url: cand.url, code: 'QUEUED_SENT', detail: `Sent queued message${fbHint}: "${preview(item.text)}"` });
+                    anySent = true;
+                    break;
+                }
+                if (res.sendClicked || res.code === 'SEND_NOT_ACCEPTED') {
+                    handledTabIds.add(cand.id);
+                    claimedTabIds.add(cand.id);
+                    updatedItems.set(item.id, {
+                        ...item,
+                        status: 'verifying',
+                        verifyTries: 0,
+                        awaitingUnlock: false,
+                        createdTabId: cand.id,
+                        targetUrl: res.url || cand.url || item.targetUrl,
+                        beforeUserMessages: res.beforeUserMessages,
+                        repeatedSameMessage: res.repeatedSameMessage
+                    });
+                    verifying = true;
+                    anyVerifying = true;
+                    await logEvent(p, { tabId: cand.id, title: cand.title || 'Any open chat', url: cand.url, debug: res.debug, code: 'WAITING', detail: 'Clicked Send for queued message; verifying delivery in 30s.' });
+                    break;
+                }
+                if ((res.code === 'RATE_LIMITED' || res.code === 'DISABLED') && !isUnlocking) {
+                    hitNewRateLimit = true;
+                    anyHitLimit = true;
+                    const parsedReset = parseRateLimitResetAt(res.bannerText || res.detail || '', Date.now());
+                    if (parsedReset && (!bestBannerResetAt || parsedReset < bestBannerResetAt)) bestBannerResetAt = parsedReset;
+                    newRlEntries.push({
+                        tabId: cand.id,
+                        title: cand.title || 'Any open chat',
+                        url: cand.url,
+                        detectedAt: Date.now(),
+                        bannerText: String(res.bannerText || res.detail || '').slice(0, 240),
+                        userMessageCount: Number.isFinite(res.userMessageCount) ? res.userMessageCount : null,
+                        resetAtHint: parsedReset
+                    });
+                    await logEvent(p, { tabId: cand.id, title: cand.title || 'Any open chat', url: cand.url, code: 'QUEUED_PAUSED', detail: 'Hit rate limit mid-queue; remaining message(s) saved for next 5h reset.' });
+                    break;
+                }
+                anyFailed.push({ tab: cand, res });
+            }
+            if (anySent || anyVerifying || anyHitLimit) continue;
+
+            if (!anyFailed.length && cooldownSkipped > 0) {
+                waitingBusy = true;
+                continue;
+            }
+            if (anyFailed.every(a => a.res.code === 'BUSY')) {
+                const busyTries = (item.busyTries || 0) + 1;
+                if (busyTries >= 40) {
+                    removedIds.add(item.id);
+                    await logEvent(p, { title: 'Any open chat', code: 'QUEUED_BLOCKED', detail: `Open chat tab(s) stayed busy for ${busyTries} checks; skipped queued message: "${preview(item.text)}"` });
+                } else {
+                    updatedItems.set(item.id, { ...item, busyTries });
+                    waitingBusy = true;
+                }
+                continue;
+            }
+            const tries = (item.tries || 0) + 1;
+            const summary = anyFailed.slice(0, 4).map(a => `${String(a.tab.title || 'Chat').slice(0, 18)}:${a.res.code}`).join(', ');
+            const dbg = anyFailed.slice(0, 3).map(a => a.res.debug).filter(Boolean).join(' || ') || undefined;
+            if (tries < MAX_RETRIES) {
+                let reloadedOnce = !!item.reloadedOnce;
+                if (tries === 2 && !reloadedOnce && typeof chrome.tabs.reload === 'function') {
+                    const toReload = anyFailed
+                        .filter(a => ['NO_COMPOSER', 'DISABLED', 'RATE_LIMITED'].includes(a.res.code))
+                        .slice(0, 2);
+                    for (const { tab: rTab } of toReload) {
+                        try {
+                            await chrome.tabs.reload(rTab.id);
+                            reloadedOnce = true;
+                            await logEvent(p, { tabId: rTab.id, title: rTab.title || 'Any open chat', url: rTab.url, code: 'RELOADED', detail: 'Reloaded tab once to recover composer for queued message.' });
+                        } catch { /* continue retry */ }
+                    }
+                }
+                updatedItems.set(item.id, { ...item, tries, reloadedOnce, awaitingUnlock: isUnlocking });
+                needsResetRetry = true;
+                await logEvent(p, { title: 'Any open chat', debug: dbg, code: 'WAITING', detail: `Tried ${anyFailed.length} open tab(s) (${summary}), try ${tries}/${MAX_RETRIES}; retrying queued message in 30s.` });
+            } else {
+                removedIds.add(item.id);
+                await logEvent(p, { title: 'Any open chat', debug: dbg, code: 'QUEUED_BLOCKED', detail: `Queued message failed across ${anyFailed.length} tab(s) (${summary}): "${preview(item.text)}"` });
+            }
+            continue;
+        }
+
         let tab = null;
-        if (item.targetTabId !== null) {
+        if (itemMode === 'tab') {
             tab = await resolveLiveTab(p, item.targetTabId, item.targetUrl, claimedTabIds);
             if (!tab) {
                 removedIds.add(item.id);
@@ -834,7 +986,7 @@ async function drainMessageQueue(platformId, { isResetTrigger = false, manual = 
             continue;
         }
 
-        const mode = item.targetTabId === null ? 'ping' : (isUnlocking ? 'proceed' : 'queued');
+        const mode = itemMode === 'new_chat' ? 'ping' : (isUnlocking ? 'proceed' : 'queued');
         const res = await performTab(tab, item.text, mode, p);
 
         if (res.code === 'SENT') {
@@ -1177,7 +1329,7 @@ async function runResetCheck(platformId, { manual = false, continuingCycle = fal
         return { action, sentCount: totalSent, queueSent: queueRes.sentCount, proceedSent: proceedSentIds.length, remainingQueue: queueRes.remainingCount, tabIds: [...queueRes.handledTabIds, ...proceedSentIds] };
     }
 
-    if (queueRes.hasQueue && (queueRes.needsResetRetry || queueRes.verifying || queueRes.waitingBusy)) {
+    if (queueRes.hasQueue && (queueRes.needsResetRetry || queueRes.verifying || queueRes.waitingBusy || (queueRes.remainingCount > 0 && !queueRes.hitNewRateLimit))) {
         const tries = (existing?.action === 'queued' ? (existing.tries || 0) : 0) + 1;
         await scheduleRetry('retrying', 'queued', null, tries, queueRes.verifying ? 'Verifying queued message...' : queueRes.waitingBusy ? 'Waiting for tab to finish generating...' : 'Retrying queued message in 30s...');
         return { action: 'queued', status: 'retrying', remainingQueue: queueRes.remainingCount };
@@ -2153,7 +2305,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             case 'SCAN_NOW': return scanRateLimits(p, { logSummary: true, updateScanAt: true });
             case 'SET_PING_TAB': return setPingTab(p, message.tabId);
             case 'SET_NEXT_RESET': return setNextReset(p, { dueAt: message.dueAt, remainingMinutes: message.remainingMinutes });
-            case 'ADD_QUEUED_MESSAGE': return addQueuedMessage(p, message.windowId, { text: message.text, targetTabId: message.targetTabId, targetWindowId: message.targetWindowId });
+            case 'ADD_QUEUED_MESSAGE': return addQueuedMessage(p, message.windowId, { text: message.text, targetTabId: message.targetTabId, targetMode: message.targetMode, targetWindowId: message.targetWindowId });
             case 'REMOVE_QUEUED_MESSAGE': return removeQueuedMessage(p, message.id);
             case 'MOVE_QUEUED_MESSAGE': return moveQueuedMessage(p, message.id, message.direction);
             case 'CLEAR_QUEUE': return clearQueue(p);

@@ -178,7 +178,7 @@ function renderTimer() {
     if (state.monitor.queueDraining && queuedCount > 0) {
         actionEl.textContent = `Sending queued messages one by one (${queuedCount} remaining)…`;
     } else if (queuedCount > 0) {
-        actionEl.textContent = `${queuedCount} future message${queuedCount === 1 ? '' : 's'} queued → will send on reset`;
+        actionEl.textContent = `${queuedCount} future message${queuedCount === 1 ? '' : 's'} queued → will send instead of "${state.settings.pingMessage}"`;
     } else if (pausedCount > 0) {
         actionEl.textContent = `${pausedCount} paused chat${pausedCount === 1 ? '' : 's'} waiting → will send "${state.settings.proceedMessage}"`;
     } else {
@@ -191,11 +191,16 @@ function renderQueue() {
     const queue = state.messageQueue || [];
     const select = $('queueTarget');
     const platformName = getPlatform(activePlatform).name;
-    const selectSig = `${platformName}|${allTabs.map(t => `${t.id}:${t.windowNumber}:${t.isCurrentWindow}:${t.title}`).join('|')}`;
+    const pingMsg = state?.settings?.pingMessage || 'hi';
+    const selectSig = `${platformName}|${pingMsg}|${allTabs.map(t => `${t.id}:${t.windowNumber}:${t.isCurrentWindow}:${t.title}`).join('|')}`;
     if (selectSig !== lastQueueSelectSig) {
         lastQueueSelectSig = selectSig;
         const prevValue = select.value;
         select.replaceChildren();
+        const anyChatOpt = document.createElement('option');
+        anyChatOpt.value = 'any_chat';
+        anyChatOpt.textContent = `Any open ${platformName} chat (replaces "${pingMsg}")`;
+        select.append(anyChatOpt);
         for (const tab of allTabs) {
             const opt = document.createElement('option');
             opt.value = String(tab.id);
@@ -225,7 +230,7 @@ function renderQueue() {
     };
     const tabLookup = new Map(allTabs.map(t => [t.id, t]));
     const findLiveTab = item => {
-        if (item.targetTabId === null) return null;
+        if (item.targetMode === 'any_chat' || item.targetTabId === null) return null;
         const direct = tabLookup.get(item.targetTabId);
         if (direct) return direct;
         const wanted = item.targetUrl ? normUrl(item.targetUrl) : '';
@@ -233,7 +238,7 @@ function renderQueue() {
     };
     const listSig = `${busy}|${queue.map(item => {
         const liveTab = findLiveTab(item);
-        return `${item.id}:${item.status}:${item.targetTabId}:${liveTab ? `${liveTab.id}:${liveTab.isCurrentWindow}:${liveTab.windowNumber}:${liveTab.title}` : `closed:${item.targetTitle}`}:${item.text}`;
+        return `${item.id}:${item.status}:${item.targetMode || ''}:${item.targetTabId}:${liveTab ? `${liveTab.id}:${liveTab.isCurrentWindow}:${liveTab.windowNumber}:${liveTab.title}` : `closed:${item.targetTitle}`}:${item.text}`;
     }).join('|')}`;
     if (listSig === lastQueueListSig) return;
     const hadPrevious = lastQueueListSig !== '';
@@ -270,7 +275,9 @@ function renderQueue() {
         const targetPill = document.createElement('span');
         targetPill.className = 'pill target';
         const liveTab = findLiveTab(item);
-        if (item.targetTabId === null) {
+        if (item.targetMode === 'any_chat') {
+            targetPill.textContent = 'Any open chat';
+        } else if (item.targetTabId === null) {
             targetPill.textContent = 'New chat';
         } else if (liveTab) {
             targetPill.textContent = liveTab.isCurrentWindow ? liveTab.title : `Win ${liveTab.windowNumber} · ${liveTab.title}`;
@@ -611,9 +618,10 @@ async function submitQueuedMessage() {
     const text = $('queueInput').value.trim();
     if (!text) return showFeedback('Type a message to add to the queue.', true);
     const targetVal = $('queueTarget').value;
-    const targetTabId = targetVal === 'new_chat' || !targetVal ? null : Number(targetVal);
+    const targetMode = targetVal === 'any_chat' ? 'any_chat' : (targetVal === 'new_chat' || !targetVal ? 'new_chat' : 'tab');
+    const targetTabId = targetMode === 'tab' ? Number(targetVal) : (targetMode === 'any_chat' ? 'any_chat' : null);
     await runAction(async () => {
-        const res = await call('ADD_QUEUED_MESSAGE', { windowId, text, targetTabId, targetWindowId: windowId });
+        const res = await call('ADD_QUEUED_MESSAGE', { windowId, text, targetTabId, targetMode, targetWindowId: windowId });
         $('queueInput').value = '';
         return res;
     }, res => {

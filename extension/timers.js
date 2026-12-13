@@ -36,7 +36,7 @@ export function countdownView(status, now = Date.now()) {
         return { kind: 'due', dueAt: resetAt, note: 'Reset due — checking tabs shortly...' };
     }
     const note = queuedCount > 0
-        ? `${queuedCount} queued message${queuedCount === 1 ? '' : 's'} → will send on reset`
+        ? `${queuedCount} queued message${queuedCount === 1 ? '' : 's'} → will send instead of "${pingMsg}"`
         : pausedCount > 0
             ? `${pausedCount} paused chat${pausedCount === 1 ? '' : 's'} waiting → will send "${proceedMsg}"`
             : `No paused chats → will send "${pingMsg}" to start the next 5h window`;

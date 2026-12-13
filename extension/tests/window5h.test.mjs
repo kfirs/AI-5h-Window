@@ -481,3 +481,53 @@ test('Ping cascades across every open chat tab until one succeeds, or stops clea
     const logs = await call({ type: 'GET_LOGS', platform: 'chatgpt', limit: 3 });
     assert.match(logs[0].detail, /trying all 2 open ChatGPT tabs/);
 }));
+
+test('Ad-hoc queued messages ("any_chat" & specific tabs) replace "hi", cascade across open chats, and never fall through to "hi" while queued items remain', () => withClock(async clock => {
+    const stub = mockChrome({
+        101: [
+            { id: 110, windowId: 101, title: 'Broken Tab', url: 'https://chatgpt.com/c/broken-q', status: 'complete' },
+            { id: 111, windowId: 101, title: 'Working Tab', url: 'https://chatgpt.com/c/work-q', status: 'complete' }
+        ]
+    });
+    await import('../background.js?v3-adhoc-replaces-hi');
+    const call = async msg => { const res = await stub.send(msg); assert.equal(res.ok, true, res.error); return res.data; };
+
+    await call({ type: 'START', platform: 'chatgpt', settings: { windowMinutes: 300 } });
+    // Queue two ad-hoc messages targeting "Any open chat (replaces hi)"
+    await call({ type: 'ADD_QUEUED_MESSAGE', platform: 'chatgpt', windowId: 101, targetTabId: 'any_chat', targetMode: 'any_chat', text: 'Ad-hoc task 1' });
+    await call({ type: 'ADD_QUEUED_MESSAGE', platform: 'chatgpt', windowId: 101, targetTabId: 'any_chat', targetMode: 'any_chat', text: 'Ad-hoc task 2' });
+
+    stub.proceedReplies.set(110, { code: 'NO_COMPOSER', detail: 'No box' });
+    stub.proceedReplies.set(111, { code: 'SENT', detail: 'Sent task 1' });
+    stub.queuedReplies.set(110, { code: 'NO_COMPOSER', detail: 'No box' });
+    stub.queuedReplies.set(111, { code: 'SENT', detail: 'Sent task 2' });
+
+    // On 5h reset: cascades 110 -> 111, sends "Ad-hoc task 1", ZERO "hi" sent, next reset advances +5h!
+    clock.setMinutes(300);
+    await stub.alarm('chatgpt');
+    assert.ok(stub.histories.some(h => h.tabId === 111 && h.message === 'Ad-hoc task 1'));
+    assert.equal(stub.histories.filter(h => h.message === 'hi').length, 0);
+    assert.equal((await call({ type: 'GET_STATUS', platform: 'chatgpt', windowId: 101 })).messageQueue.length, 1);
+
+    // Next drain tick sends "Ad-hoc task 2" (still zero "hi" sent!)
+    clock.setMinutes(301);
+    await stub.alarm('chatgpt');
+    assert.ok(stub.histories.some(h => h.tabId === 111 && h.message === 'Ad-hoc task 2'));
+    assert.equal(stub.histories.filter(h => h.message === 'hi').length, 0);
+    assert.equal((await call({ type: 'GET_STATUS', platform: 'chatgpt', windowId: 101 })).messageQueue.length, 0);
+
+    // Edge case: 2 items queued for same closed tab vs another item — if item 1 is skipped on reset while item 2 remains, MUST NOT send "hi"
+    stub.tabSets[101] = [
+        { id: 111, windowId: 101, title: 'Working Tab', url: 'https://chatgpt.com/c/work-q', status: 'complete' },
+        { id: 112, windowId: 101, title: 'Temp Tab', url: 'https://chatgpt.com/c/temp', status: 'complete' }
+    ];
+    await call({ type: 'ADD_QUEUED_MESSAGE', platform: 'chatgpt', windowId: 101, targetTabId: 112, text: 'Old tab msg 1' });
+    await call({ type: 'ADD_QUEUED_MESSAGE', platform: 'chatgpt', windowId: 101, targetTabId: 112, text: 'Old tab msg 2' });
+    // Close tab 112 before reset; on reset msg 1 is skipped while msg 2 is still in queue -> schedules retry instead of sending "hi"!
+    stub.tabSets[101] = [
+        { id: 111, windowId: 101, title: 'Working Tab', url: 'https://chatgpt.com/c/work-q', status: 'complete' }
+    ];
+    clock.setMinutes(600);
+    await stub.alarm('chatgpt');
+    assert.equal(stub.histories.filter(h => h.message === 'hi').length, 0);
+}));
